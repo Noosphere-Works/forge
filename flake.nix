@@ -402,6 +402,33 @@
                 kind = "cli";
                 port = "3000";
               }).drvPath;
+
+          # The release inspector, and the prefixes it judges
+          # (`fixture-release/prefixes.py`): hand-made ELF, PE and Mach-O
+          # files, so its Linux and Windows rules run on every system.
+          inspect = lib.release.inspect { inherit pkgs; };
+          inspectPrefixes = pkgs.runCommand "release-inspect-prefixes" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } "python3 ${./fixture-release/prefixes.py} $out";
+          # `inspected <exit> <target> <prefix> <kind> [problem…]`: the
+          # inspector on `<prefix>` as `tool`'s `<target>` exits `<exit>`
+          # and reports exactly the problems given, each by its start.
+          inspected = ''
+            inspected() {
+              status=$1 target=$2 prefix=$3 kind=$4
+              shift 4
+              if ${pkgs.lib.getExe inspect} "$target" "$prefix" tool "$kind" > report 2>&1; then
+                actual=0
+              else
+                actual=$?
+              fi
+              [ "$actual" = "$status" ] || { echo "$prefix as $target exited $actual, not $status:" >&2; cat report >&2; exit 1; }
+              for problem in "$@"; do
+                grep -qF -- "  $problem" report || { echo "$prefix as $target does not report: $problem" >&2; cat report >&2; exit 1; }
+              done
+              [ "$(grep -c '^  ' report || true)" = "$#" ] || { echo "$prefix as $target reports more than $#:" >&2; cat report >&2; exit 1; }
+            }
+          '';
         in
         {
           checks = {
@@ -643,6 +670,114 @@
               });
               assert builtins.isString (postgres { inherit pkgs; }).drvPath;
               evaluated "tools";
+            # The release inspector on good and bad prefixes: a static ELF,
+            # a dynamic or aarch64 one, a missing binary or notices, a #!
+            # line or text into the store, a symlink, a file of another
+            # target's format, a PE32 file, and a mingw runtime DLL imported
+            # but not shipped beside the importer.
+            release-inspect = pkgs.runCommand "release-inspect" { } (
+              inspected
+              + (
+                let
+                  prefix = name: "${inspectPrefixes}/${name}";
+                  store = "/nix/store/00000000000000000000000000000000-glibc";
+                in
+                ''
+                  inspected 0 linux-x86_64 ${prefix "linux-good"} cli
+                  inspected 1 linux-x86_64 ${prefix "linux-dynamic"} cli \
+                    "bin/tool: has a program interpreter (${store}/lib/ld-linux-x86-64.so.2)"
+                  inspected 1 linux-x86_64 ${prefix "linux-aarch64"} cli "bin/tool: is not an x86-64 ELF file (AArch64)"
+                  inspected 1 linux-x86_64 ${prefix "linux-no-binary"} cli "bin/tool: is missing"
+                  inspected 1 linux-x86_64 ${prefix "linux-no-notices"} cli \
+                    "share/licenses/tool/THIRD-PARTY-NOTICES: is missing or empty"
+                  inspected 0 linux-x86_64 ${prefix "linux-no-notices"} flake
+                  inspected 1 linux-x86_64 ${prefix "linux-empty-notices"} cli \
+                    "share/licenses/tool/THIRD-PARTY-NOTICES: is missing or empty"
+                  inspected 1 linux-x86_64 ${prefix "linux-shebang"} cli \
+                    "libexec/tool/helper: has a #! line into /nix/store: #!${store}/bin/sh"
+                  inspected 1 linux-x86_64 ${prefix "linux-store-text"} cli "share/tool/config: names /nix/store (line 2)"
+                  inspected 1 linux-x86_64 ${prefix "linux-symlink"} cli "bin/link: is a symlink"
+                  inspected 1 linux-x86_64 ${prefix "linux-pe"} cli \
+                    "libexec/tool/helper.exe: is a PE file; only the windows-x86_64 archive may hold one"
+                  inspected 1 darwin-aarch64 ${prefix "linux-good"} cli \
+                    "bin/tool: is an ELF file; only the linux-x86_64 archive may hold one"
+                  inspected 0 windows-x86_64 ${prefix "windows-good"} cli
+                  inspected 1 windows-x86_64 ${prefix "windows-pthread"} cli \
+                    "bin/tool.exe: imports libwinpthread-1.dll, a mingw runtime DLL the archive does not ship beside it"
+                  inspected 0 windows-x86_64 ${prefix "windows-pthread-shipped"} cli
+                  inspected 1 windows-x86_64 ${prefix "windows-pthread-elsewhere"} cli \
+                    "bin/tool.exe: imports libwinpthread-1.dll"
+                  inspected 1 windows-x86_64 ${prefix "windows-pe32"} cli "bin/tool.exe: is not a PE32+ x86-64 file"
+                  inspected 1 windows-x86_64 ${prefix "windows-elf"} cli \
+                    "libexec/tool/helper: is an ELF file; only the linux-x86_64 archive may hold one"
+                  inspected 1 linux-x86_64 ${prefix "windows-good"} cli \
+                    "bin/tool: is missing" "bin/tool.exe: is a PE file; only the windows-x86_64 archive may hold one"
+                  ! ${pkgs.lib.getExe inspect} riscv ${prefix "linux-good"} tool cli 2> /dev/null || { echo "an unknown target passed" >&2; exit 1; }
+                  ! ${pkgs.lib.getExe inspect} linux-x86_64 ${prefix "linux-good"} tool server 2> /dev/null || { echo "an unknown kind passed" >&2; exit 1; }
+                ''
+                # Off macOS, a Mach-O file cannot be inspected and is refused.
+                + pkgs.lib.optionalString (!pkgs.stdenv.hostPlatform.isDarwin) ''
+                  inspected 1 darwin-aarch64 ${prefix "darwin-macho"} cli \
+                    "bin/tool: is a Mach-O file, which only macOS can inspect"
+                ''
+                + "touch $out\n"
+              )
+            );
+          }
+          // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+            # The release inspector's Mach-O rules on `tool`'s own Darwin
+            # target, which passes, and copies of its binary that link a
+            # store library, carry an LC_RPATH into the store, or were
+            # changed after signing, and a bare Mach-O header, unsigned.
+            # Copies are re-signed with nixpkgs' sigtool, and the inspector
+            # verifies with `fixture-release/codesign.py`, a stand-in for
+            # `codesign -v` on ad-hoc signed files, so the check never needs
+            # the host's `/usr/bin/codesign` and runs the same in or out of
+            # Nix's sandbox.
+            release-inspect-darwin =
+              pkgs.runCommand "release-inspect-darwin"
+                {
+                  nativeBuildInputs = [
+                    pkgs.cctools
+                    pkgs.darwin.sigtool
+                    pkgs.python3
+                  ];
+                }
+                (
+                  inspected
+                  + (
+                    let
+                      good = tool.release.targets.darwin-aarch64;
+                      store = "/nix/store/00000000000000000000000000000000";
+                    in
+                    ''
+                      cp -R ${good} bad
+                      chmod -R u+w bad
+                      mkdir bad/libexec
+                      cp bad/bin/tool bad/libexec/linked
+                      install_name_tool -change /usr/lib/libSystem.B.dylib ${store}-libSystem/lib/libSystem.B.dylib bad/libexec/linked
+                      codesign -f -s - bad/libexec/linked
+                      cp bad/bin/tool bad/libexec/rpath
+                      install_name_tool -add_rpath ${store}-rpath/lib bad/libexec/rpath
+                      codesign -f -s - bad/libexec/rpath
+                      cp bad/bin/tool bad/libexec/modified
+                      python3 -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); d[0x4000] ^= 0xff; open(sys.argv[1], "wb").write(d)' bad/libexec/modified
+                      mkdir host
+                      printf '#!%s\nexec python3 %s "$@"\n' "$(command -v bash)" ${./fixture-release/codesign.py} > host/codesign
+                      chmod +x host/codesign
+                      export PATH=$PWD/host:$PATH
+                      inspected 0 darwin-aarch64 ${good} cli
+                      inspected 1 darwin-x86_64 ${good} cli "bin/tool: does not hold x86_64 (it holds: arm64)"
+                      inspected 1 darwin-aarch64 bad cli \
+                        "libexec/linked: links a library from /nix/store: ${store}-libSystem/lib/libSystem.B.dylib" \
+                        "libexec/rpath: has an LC_RPATH into /nix/store: ${store}-rpath/lib" \
+                        "libexec/modified: is not validly signed: libexec/modified: invalid signature (code or signature have been modified)"
+                      inspected 1 darwin-aarch64 ${inspectPrefixes}/darwin-macho cli \
+                        "bin/tool: is not validly signed: bin/tool: code object is not signed at all"
+                      touch $out
+                    ''
+                  )
+                );
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
             # Eval-only: the image of each kind, and a refused kind.

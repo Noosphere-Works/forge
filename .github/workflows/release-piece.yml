@@ -3,8 +3,8 @@
 # `build` builds the piece's package, its gate (a Rust piece's tests run inside it). The
 # `binary` job runs once per release target `plan` found in the flake's
 # `legacyPackages.<system>.npRelease.<piece>.targets`, each on its system's runner and in
-# parallel with the others, and builds, inspects and packs that target's
-# `$out/bin` (one portable binary, or a relocatable client plus its libraries).
+# parallel with the others, and builds that target's install prefix, inspects every file in
+# it with the `lib.release.inspect` of the forge the project's flake locks, and packs it.
 # `publish`, the only job allowed to write, creates the GitHub release once every job it
 # needs passed; a piece with no targets publishes with no assets.
 #
@@ -284,24 +284,54 @@ jobs:
             - uses: cachix/install-nix-action@v31
               with:
                   extra_nix_config: ${{ steps.nix.outputs.conf }}
-            - name: Build, inspect and pack the binary
+            # The inspector is the one in the forge the project's flake locks, so the rules
+            # move with that input; a lock from before forge had one fails here.
+            - name: Write the inspector recipe
+              run: |
+                  set -euo pipefail
+                  cat > "$RUNNER_TEMP/inspect.nix" <<'NIX'
+                  # forge's release inspector, from the forge the flake at FLAKE locks, built
+                  # with the flake's nixpkgs for SYSTEM.
+                  let
+                    env =
+                      name:
+                      let
+                        value = builtins.getEnv name;
+                      in
+                      if value == "" then throw "${name} is not set" else value;
+                    flake = builtins.getFlake (env "FLAKE");
+                    forge = flake.inputs.forge or (throw "the flake has no forge input");
+                    nixpkgs = flake.inputs.nixpkgs or (throw "the flake has no nixpkgs input");
+                  in
+                  if forge ? lib.release.inspect then
+                    forge.lib.release.inspect { pkgs = nixpkgs.legacyPackages.${env "SYSTEM"}; }
+                  else
+                    throw "the flake's forge has no `lib.release.inspect`: update the forge input"
+                  NIX
+            - name: Build, inspect and pack the target
               env:
                   PIECE: ${{ inputs.piece }}
+                  KIND: ${{ inputs.kind }}
                   TARGET: ${{ matrix.target }}
                   SYSTEM: ${{ matrix.system }}
+                  TARGET_SHA: ${{ inputs.target_sha }}
                   ASSETS: ${{ runner.temp }}/assets
                   NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
               run: |
                   # Build, inspect and pack one of a piece's release targets, a CLI's or a flake
                   # piece's alike: the one the flake lists as
-                  # `legacyPackages.<system>.npRelease.<piece>.targets.<target>`, packed as
-                  # `<piece>-<target>.tar.gz` from every file in that target's `$out/bin`.
+                  # `legacyPackages.<system>.npRelease.<piece>.targets.<target>`, an install
+                  # prefix packed whole as `<piece>-<target>.tar.gz` (`./bin/<piece>`,
+                  # `./share/licenses/<piece>/…`, …).
                   #
-                  # Reads PIECE, TARGET, SYSTEM (the system this runner builds), ASSETS (the
-                  # directory the archive lands in) and NP_GIT_TOKEN. Whatever builds it, a Linux
-                  # binary must be static (musl), a Windows target ships `bin/<piece>.exe`, and a
-                  # macOS binary must be signed. The job does not run the packed binary. macOS
-                  # ships bash 3.2: no mapfile or associative arrays here.
+                  # Reads PIECE, KIND, TARGET, SYSTEM (the system this runner builds),
+                  # TARGET_SHA, ASSETS (the directory the archive lands in), NP_GIT_TOKEN and
+                  # the inspector recipe at $RUNNER_TEMP/inspect.nix. Whatever builds it, every
+                  # file in the prefix must pass the inspector: a Linux executable static
+                  # (musl), a Windows one free of unshipped mingw runtime DLLs, a macOS one
+                  # signed, none linking /nix/store, and a CLI's prefix with its licence
+                  # notices. The job does not run the packed binary. macOS ships bash 3.2: no
+                  # mapfile or associative arrays here.
                   set -euo pipefail
 
                   # NP_GIT_TOKEN, when set, reads the private github.com repositories the
@@ -332,60 +362,31 @@ jobs:
                   out="$build/$TARGET"
                   nix build ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET" \
                     --print-build-logs --out-link "$out"
-                  case "$TARGET" in
-                    linux-x86_64)
-                      binary=$PIECE
-                      bin="$out/bin/$binary"
-                      [ -f "$bin" ] || fail "$TARGET has no bin/$binary"
-                      header=$(readelf -h "$bin") || fail "$TARGET/bin/$binary is not an ELF binary"
-                      grep -q 'X86-64' <<< "$header" || fail "$TARGET/bin/$binary is not an x86-64 binary"
-                      # Captured first: grep -q closing a pipe early would fail readelf under pipefail.
-                      programs=$(readelf -l "$bin")
-                      dynamic=$(readelf -d "$bin")
-                      if grep -q 'program interpreter' <<< "$programs"; then
-                        fail "$TARGET/bin/$binary has a program interpreter; a released Linux binary must be static"
-                      fi
-                      if grep -q /nix/store <<< "$programs$dynamic"; then
-                        echo "$programs$dynamic" | grep /nix/store >&2
-                        fail "$TARGET/bin/$binary refers to /nix/store"
-                      fi
-                      ;;
-                    windows-x86_64)
-                      binary="$PIECE.exe"
-                      [ -f "$out/bin/$binary" ] || fail "$TARGET has no bin/$binary"
-                      ;;
-                    darwin-aarch64 | darwin-x86_64)
-                      binary=$PIECE
-                      bin="$out/bin/$binary"
-                      [ -f "$bin" ] || fail "$TARGET has no bin/$binary"
-                      case "$TARGET" in
-                        darwin-aarch64)
-                          file "$bin" | grep -q arm64 || fail "$TARGET/bin/$binary is not arm64"
-                          ;;
-                        darwin-x86_64)
-                          file "$bin" | grep -q x86_64 || fail "$TARGET/bin/$binary is not x86_64"
-                          ;;
-                      esac
-                      # Every Mach-O under bin must be signed and free of
-                      # /nix/store links.
-                      while IFS= read -r -d '' mach; do
-                        file "$mach" | grep -q Mach-O || continue
-                        links=$(otool -L "$mach")
-                        echo "$links"
-                        libraries=$(tail -n +2 <<< "$links")
-                        rel=${mach#"$out/bin/"}
-                        if grep -q /nix/store <<< "$libraries"; then
-                          fail "$TARGET/bin/$rel links a library from /nix/store"
-                        fi
-                        codesign -v "$mach" || fail "$TARGET/bin/$rel is not validly signed"
-                      done < <(find "$out/bin" -type f -print0)
-                      # No AppleDouble `._` files in the archive.
-                      export COPYFILE_DISABLE=1
-                      ;;
-                  esac
+
+                  # A writable copy of the prefix: the store's read-only modes would make the
+                  # directories an extraction creates, or merges into, read-only. Copying keeps
+                  # links as links, which the inspector refuses.
+                  prefix="$build/prefix"
+                  mkdir "$prefix"
+                  cp -R "$out/." "$prefix/"
+                  chmod -R u+w "$prefix"
+
+                  # FLAKE pins the checkout at TARGET_SHA (shallow: actions/checkout fetches
+                  # one commit).
+                  FLAKE="git+file://$PWD?rev=$TARGET_SHA&shallow=1"
+                  export FLAKE SYSTEM
+                  inspector=$(nix build --impure --expr "import \"$RUNNER_TEMP/inspect.nix\"" \
+                    --no-link --print-out-paths --print-build-logs) \
+                    || fail "the inspector from the flake's forge did not build"
+                  if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE" "$KIND"; then
+                    fail "$TARGET did not pass inspection"
+                  fi
+
                   mkdir -p "$ASSETS"
-                  # The archive is every file in $out/bin.
-                  tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$out/bin" .
+                  # No AppleDouble `._` files or extended attributes in the archive.
+                  export COPYFILE_DISABLE=1
+                  # The archive is the whole prefix.
+                  tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$prefix" .
                   ls -l "$ASSETS"
             - uses: actions/upload-artifact@v4
               with:

@@ -255,6 +255,18 @@ jobs:
 
 forge passes it to the jobs that run Nix on the project, and to no other: `plan` (`nix eval`), and the piece's `build` and `binary` (`nix build`). Each of those steps sets it, for that step only, as git's `url.https://x-access-token:<token>@github.com/.insteadOf https://github.com/` (through `GIT_CONFIG_COUNT`, which Nix's git fetcher honours) and as Nix's `access-tokens = github.com=<token>` (through `NIX_CONFIG`, for `github:` inputs; it takes the place of the run's own token there). Nix evaluates, and so fetches, in the job's own process, not in the daemon, so the step's environment carries it to both `nix eval` and `nix build`. `publish` never receives it. Without it, the jobs run exactly as before.
 
+For each release target the flake lists under `legacyPackages.<system>.npRelease.<piece>.targets`, the `binary` job builds that target's install prefix, inspects it, and packs the whole prefix as `<piece>-<target>.tar.gz`. The archive has no top-level directory: its members are `./bin/<piece>` (`./bin/<piece>.exe` on Windows), `./share/licenses/<piece>/…` and whatever else the prefix holds, so `tar -xzf <piece>-<target>.tar.gz -C ~/.local` installs it. The prefix is packed from a copy whose files and directories its owner can write, so extracting it never leaves a read-only directory behind. Archives packed by forge 0.1.16 and earlier held `$out/bin` at their root (`./<piece>`); a consumer that extracts `./<piece>` must now extract `./bin/<piece>`. This applies to every kind with targets, flake pieces and hand-listed targets included.
+
+The inspector is `lib.release.inspect { pkgs }`, a program run as `forge-release-inspect <target> <prefix> <piece> <kind>`. The job builds it from the forge the project's flake locks (`flake.inputs.forge`, with the flake's `nixpkgs`), so its rules move with that input; a lock from before it existed fails the job with "the flake's forge has no `lib.release.inspect`: update the forge input", and nothing is packed. It judges every file in the prefix by `file`'s reading, and refuses the target, listing each problem by its path:
+
+- The prefix holds `bin/<piece>` (`bin/<piece>.exe` on Windows), and regular files and directories only: no symlinks. A CLI's (`kind` `cli`) also holds a non-empty `share/licenses/<piece>/THIRD-PARTY-NOTICES`.
+- An ELF file belongs to `linux-x86_64` only: x86-64, no program interpreter (static), no `/nix/store` in its program headers or dynamic section.
+- A Mach-O file belongs to the Darwin targets only: it holds the target's architecture (`lipo -archs`), links no `/nix/store` library (`otool -L`), has no `LC_RPATH` into `/nix/store` (`otool -l`), and passes `codesign -v`. `codesign` comes from `PATH` (the runner's `/usr/bin/codesign`); `otool` and `lipo` ship with the inspector on Darwin only, so a Mach-O file is inspected on macOS alone.
+- A PE file belongs to `windows-x86_64` only: PE32+ x86-64, importing (`objdump -p`) no mingw runtime DLL (`libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, …) unless that DLL ships in the same directory, where Windows finds it.
+- Any other file has no `#!` line naming `/nix/store`; one that is not executable has no `/nix/store` in its text. An executable is not searched beyond its `#!` line, since a Rust binary embeds the paths of its vendored sources.
+
+forge never rewrites or re-signs a file it did not build: a declared file that fails is the provider's to make portable.
+
 To change a recipe, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Caches and runners

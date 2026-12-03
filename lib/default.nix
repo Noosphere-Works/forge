@@ -8,4 +8,5 @@
   postgres = import ./postgres.nix;
   tools = import ./tools.nix;
   image = import ./image.nix;
+  release = import ./release.nix;
 }
