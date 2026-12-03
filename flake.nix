@@ -142,6 +142,8 @@
             inherit source;
             notices = [ ];
           };
+          # The helper's notice, its text without a final newline.
+          helperNotice = builtins.toFile "helper-LICENSE" "the helper's licence";
           # The same entries for every target forge knows.
           everyTarget =
             entries:
@@ -158,7 +160,10 @@
               crate = "tool";
             };
           toolWithFiles = withFiles (everyTarget {
-            "libexec/tool/helper" = declaredFile "${helper}/bin/helper";
+            "libexec/tool/helper" = {
+              source = "${helper}/bin/helper";
+              notices = [ helperNotice ];
+            };
             "share/tool" = declaredFile data;
           });
           # Every target keyed, with nothing extra.
@@ -216,6 +221,39 @@
             };
             scalar = "libexec/tool/helper";
           };
+          # `fixture-notices/`, a Cargo workspace whose CLI `noticed` depends on
+          # `cfg-if` 1.0.0, which ships its licence texts, and `pdqselect`
+          # 0.1.0, which ships none: the workspace supplies its text under
+          # `[workspace.metadata.np.license-texts]`. `noticed` declares MIT,
+          # whose text is the workspace root's `LICENSE`.
+          noticesRoot = ./fixture-notices;
+          noticesWorkspace = rust.workspace {
+            inherit pkgs system;
+            root = noticesRoot;
+          };
+          noticed = rust.cli {
+            workspace = noticesWorkspace;
+            crate = "noticed";
+          };
+          # Without the workspace's table the build fails, naming pdqselect.
+          noticesMissing = rust.notices {
+            inherit (noticesWorkspace) craneLib;
+            src = pkgs.lib.cleanSource noticesRoot;
+            crate = "noticed";
+            triple = "x86_64-unknown-linux-musl";
+          };
+          # `fixture-notices/invalid/<name>`: the same workspace with a table
+          # `rust.cli` refuses at evaluation.
+          refusedTexts =
+            name:
+            !(builtins.tryEval
+              (rust.cli {
+                workspace = noticesWorkspace // {
+                  root = noticesRoot + "/invalid/${name}";
+                };
+                crate = "noticed";
+              }).release.notices.linux-x86_64.drvPath
+            ).success;
           shared = rust.library {
             inherit workspace;
             crate = "shared";
@@ -354,17 +392,93 @@
         in
         {
           checks = {
-            # `tool` builds at its manifest's version and runs.
-            # Its prefix holds `bin/tool` and nothing else.
+            # `tool` builds at its manifest's version and runs. Its prefix
+            # holds `bin/tool` and its notices: no third-party package, no
+            # licence of its own (it declares none), and the Rust standard
+            # library's.
             rust-tool =
               assert expect "rust-tool version" tool.package.version "0.1.0";
               pkgs.runCommand "rust-tool" { } ''
                 version=$(${tool.package}/bin/tool --version)
                 [ "$version" = "tool 0.1.0" ] || { echo "tool --version printed: $version" >&2; exit 1; }
                 layout=$(cd ${tool.package} && find . | LC_ALL=C sort | tr '\n' ' ')
-                [ "$layout" = ". ./bin ./bin/tool " ] || { echo "tool's prefix holds: $layout" >&2; exit 1; }
+                expected=". ./bin ./bin/tool ./share ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html "
+                [ "$layout" = "$expected" ] || { echo "tool's prefix holds: $layout" >&2; exit 1; }
+                grep -qx 'tool is built from no third-party package.' ${tool.package}/share/licenses/tool/THIRD-PARTY-NOTICES \
+                  || { echo "tool's notices list a package" >&2; exit 1; }
                 touch $out
               '';
+
+            # The notices walker on prepared metadata
+            # (`fixture-notices/walker-test.py`): texts found, missing, stale
+            # and contradicted, byte-identical texts printed once, and the
+            # crate's own licence.
+            rust-notices-walker =
+              pkgs.runCommand "rust-notices-walker" { nativeBuildInputs = [ pkgs.python3 ]; }
+                ''
+                  mkdir work
+                  cd work
+                  python3 ${./fixture-notices/walker-test.py} ${./lib/rust/notices.py}
+                  touch $out
+                '';
+
+            # `noticed`'s notices for every target, built on this system:
+            # cfg-if's own texts, pdqselect's supplied text, `noticed`'s own
+            # licence from the workspace root, and the toolchain's notices
+            # for each target. The release notices list every selected
+            # target on every system, and a bad table stops evaluation.
+            rust-notices =
+              assert expect "rust-notices targets" (builtins.attrNames noticed.release.notices) [
+                "darwin-aarch64"
+                "darwin-x86_64"
+                "linux-x86_64"
+                "windows-x86_64"
+              ];
+              assert expect "rust-notices declared" (builtins.attrNames declared.release.notices) [
+                "darwin-aarch64"
+                "linux-x86_64"
+              ];
+              assert expect "rust-notices refused table"
+                (map refusedTexts [
+                  "missing"
+                  "scalar"
+                ])
+                [
+                  true
+                  true
+                ];
+              pkgs.runCommand "rust-notices" { } ''
+                check() {
+                  dir=$1
+                  shift
+                  toolchain=$(cd $dir/toolchain && find . -type f | LC_ALL=C sort | tr '\n' ' ')
+                  [ "$toolchain" = "$* " ] || { echo "$dir/toolchain holds: $toolchain" >&2; exit 1; }
+                  for line in 'cfg-if 1.0.0' 'pdqselect 0.1.0' '  cfg-if 1.0.0: LICENSE-MIT' '  pdqselect 0.1.0: supplied by the workspace: pdqselect-LICENSE'; do
+                    grep -qxF "$line" $dir/THIRD-PARTY-NOTICES || { echo "$dir/THIRD-PARTY-NOTICES lacks: $line" >&2; exit 1; }
+                  done
+                  grep -qF 'Permission is hereby granted' $dir/THIRD-PARTY-NOTICES || { echo "$dir lacks cfg-if's MIT text" >&2; exit 1; }
+                  grep -qxF "$(cat ${noticesRoot + "/license-texts/pdqselect-LICENSE"})" $dir/THIRD-PARTY-NOTICES \
+                    || { echo "$dir lacks pdqselect's supplied text" >&2; exit 1; }
+                  cmp $dir/LICENSE ${noticesRoot + "/LICENSE"}
+                }
+                check ${noticed.release.notices.darwin-aarch64} ./rust/COPYRIGHT-library.html
+                check ${noticed.release.notices.darwin-x86_64} ./rust/COPYRIGHT-library.html
+                check ${noticed.release.notices.linux-x86_64} ./musl/COPYRIGHT ./rust/COPYRIGHT-library.html
+                check ${noticed.release.notices.windows-x86_64} ./mingw-w64/COPYING.MinGW-w64-runtime.txt ./mingw-w64/winpthreads-COPYING ./rust/COPYRIGHT-library.html
+                touch $out
+              '';
+
+            # Without the workspace's table, the build fails naming the
+            # textless package, and only it.
+            rust-notices-missing =
+              pkgs.runCommand "rust-notices-missing" { failed = pkgs.testers.testBuildFailure noticesMissing; }
+                ''
+                  log=$failed/testBuildFailure.log
+                  grep -qF '  pdqselect 0.1.0 (Apache-2.0/MIT)' $log || { cat $log >&2; exit 1; }
+                  grep -qF '[workspace.metadata.np.license-texts]' $log || { cat $log >&2; exit 1; }
+                  ! grep -qF 'cfg-if 1.0.0 (' $log || { cat $log >&2; exit 1; }
+                  touch $out
+                '';
 
             # The library builds and installs nothing.
             rust-shared = shared.package;
@@ -486,16 +600,25 @@
           // pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
             # `tool`'s prefix with declared files: the helper executable, the
             # data directory copied with its link dereferenced, no symlink,
-            # and the binary that runs.
+            # each file's notices under its path, and the binary that runs.
             rust-tool-files = pkgs.runCommand "rust-tool-files" { } ''
               cd ${toolWithFiles.package}
               layout=$(find . | LC_ALL=C sort | tr '\n' ' ')
-              expected=". ./bin ./bin/tool ./libexec ./libexec/tool ./libexec/tool/helper ./share ./share/tool ./share/tool/data.txt ./share/tool/link.txt "
+              expected=". ./bin ./bin/tool ./libexec ./libexec/tool ./libexec/tool/helper ./share ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html ./share/tool ./share/tool/data.txt ./share/tool/link.txt "
               [ "$layout" = "$expected" ] || { echo "the prefix holds: $layout" >&2; exit 1; }
               [ -z "$(find . -type l)" ] || { echo "the prefix holds a symlink" >&2; exit 1; }
               [ -x libexec/tool/helper ] || { echo "libexec/tool/helper is not executable" >&2; exit 1; }
               [ "$(cat share/tool/link.txt)" = data ] || { echo "share/tool/link.txt is not data.txt's text" >&2; exit 1; }
               [ "$(./bin/tool --version)" = "tool 0.1.0" ] || { echo "bin/tool does not run" >&2; exit 1; }
+              sed -n '/^Declared files$/,$p' share/licenses/tool/THIRD-PARTY-NOTICES > $TMPDIR/declared
+              diff ${
+                builtins.toFile "declared" (
+                  let
+                    rule = pkgs.lib.fixedWidthString 75 "-" "";
+                  in
+                  "Declared files\n==============\n\n${rule}\nlibexec/tool/helper\n${rule}\n\nthe helper's licence\n\n${rule}\nshare/tool\n${rule}\n\nUnder tool's own licence.\n"
+                )
+              } $TMPDIR/declared || { echo "the declared files' notices differ" >&2; exit 1; }
               touch $out
             '';
 

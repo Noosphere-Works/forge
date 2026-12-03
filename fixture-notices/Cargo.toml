@@ -1,0 +1,13 @@
+[workspace]
+members = ["crate/noticed"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+
+[workspace.metadata.crane]
+name = "fixture-notices"
+
+# `pdqselect` 0.1.0 publishes no licence text; this is its supplied text.
+[workspace.metadata.np.license-texts]
+pdqselect = ["license-texts/pdqselect-LICENSE"]

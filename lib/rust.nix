@@ -70,6 +70,146 @@ let
     aarch64-darwin = "darwin-aarch64";
   };
 
+  # Each release target's Rust triple, whose dependencies its notices list.
+  targetTriples = {
+    darwin-aarch64 = "aarch64-apple-darwin";
+    darwin-x86_64 = "x86_64-apple-darwin";
+    linux-x86_64 = "x86_64-unknown-linux-musl";
+    windows-x86_64 = "x86_64-pc-windows-gnu";
+  };
+
+  # A path with an empty, `.` or `..` component, or none at all.
+  badPath =
+    lib: path:
+    builtins.any (
+      component:
+      builtins.elem component [
+        ""
+        "."
+        ".."
+      ]
+    ) (lib.splitString "/" path);
+
+  # A file name the notices take as a licence text, ignoring case.
+  licenceName =
+    lib: name:
+    builtins.match "(licen[cs]e|copying|copyright|notice|unlicense).*" (lib.toLower name) != null;
+
+  # The workspace's `[workspace.metadata.np.license-texts]` in its root
+  # `Cargo.toml`: crate name to the files, relative to the workspace root,
+  # whose text stands for that crate's when a version of it ships none. Each
+  # value becomes a list of paths; a bad shape or a path that is not a file
+  # stops evaluation, naming it.
+  licenseTextsOf =
+    lib: workspace:
+    let
+      table =
+        (builtins.fromTOML (builtins.readFile (workspace.root + "/Cargo.toml")))
+        .workspace.metadata.np.license-texts or { };
+      where = "forge rust.cli: `[workspace.metadata.np.license-texts]` in Cargo.toml";
+      checkPath =
+        name: path:
+        let
+          file = workspace.root + "/${path}";
+        in
+        if !builtins.isString path then
+          throw "${where}: ${name} must list paths as strings"
+        else if lib.hasPrefix "/" path || badPath lib path then
+          throw "${where}: ${name}: \"${path}\" must be relative to the workspace root, with no empty, `.` or `..` component"
+        else if !builtins.pathExists file then
+          throw "${where}: ${name}: \"${path}\" does not exist"
+        else if builtins.readFileType file != "regular" then
+          throw "${where}: ${name}: \"${path}\" is not a file"
+        else
+          file;
+    in
+    if !builtins.isAttrs table then
+      throw "${where} must be a table of crate names to lists of paths"
+    else
+      builtins.mapAttrs (
+        name: paths:
+        if !builtins.isList paths || paths == [ ] then
+          throw "${where}: ${name} must be a non-empty list of paths"
+        else
+          map (checkPath name) paths
+      ) table;
+
+  # The licence notices of `crate` in the Cargo workspace `src`, built for
+  # `triple`: `THIRD-PARTY-NOTICES` for every third-party package the crate
+  # reaches by normal and build edges on that target, the crate's own licence
+  # files, and `toolchain/` with the notices of the Rust standard library and
+  # of the C runtime the target links statically. `licenseTexts` maps a crate
+  # name to the files that stand for its text when a version of it ships
+  # none. It runs `cargo metadata` on the vendored sources and compiles
+  # nothing. A package with no text, a stale or contradicted `licenseTexts`
+  # entry, or a missing toolchain file fails the build.
+  notices =
+    {
+      craneLib,
+      src,
+      crate,
+      triple,
+      licenseTexts ? { },
+    }:
+    let
+      pkgs = craneLib.callPackage ({ pkgs }: pkgs) { };
+      inherit (pkgs) lib;
+      texts = pkgs.writeText "license-texts.json" (
+        builtins.toJSON (builtins.mapAttrs (_: map (path: "${path}")) licenseTexts)
+      );
+      # musl's and mingw-w64's source as nixpkgs builds them; the mingw-w64
+      # runtime, its import libraries and winpthreads come from one tarball.
+      musl = pkgs.musl;
+      mingw = pkgs.windows.mingw_w64_headers;
+      extract = source: member: dest: ''
+        mkdir -p "$out/toolchain/${dirOf dest}"
+        tar -xOf ${source} ${lib.escapeShellArg member} > "$out/toolchain/${dest}"
+        [ -s "$out/toolchain/${dest}" ] || { echo "forge notices: ${member} is empty in ${source}" >&2; exit 1; }
+      '';
+      toolchain =
+        lib.optionalString (lib.hasSuffix "-linux-musl" triple) (
+          extract musl.src "musl-${musl.version}/COPYRIGHT" "musl/COPYRIGHT"
+        )
+        + lib.optionalString (lib.hasSuffix "-windows-gnu" triple) (
+          extract mingw.src
+            "mingw-w64-v${mingw.version}/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt"
+            "mingw-w64/COPYING.MinGW-w64-runtime.txt"
+          +
+            extract mingw.src "mingw-w64-v${mingw.version}/mingw-w64-libraries/winpthreads/COPYING"
+              "mingw-w64/winpthreads-COPYING"
+        );
+    in
+    craneLib.mkCargoDerivation {
+      inherit src;
+      pname = "${crate}-notices";
+      version = triple;
+      strictDeps = true;
+      cargoArtifacts = null;
+      doInstallCargoArtifacts = false;
+      # The texts are copied verbatim: no fixup touches them.
+      dontFixup = true;
+      cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
+      nativeBuildInputs = [ pkgs.buildPackages.python3 ];
+      buildPhaseCargoCommand = ''
+        cargo metadata --format-version 1 --locked --offline --filter-platform ${triple} > "$TMPDIR/filtered.json"
+        cargo metadata --format-version 1 --locked --offline > "$TMPDIR/all.json"
+      '';
+      installPhaseCommand = ''
+        python3 ${./rust/notices.py} \
+          --metadata "$TMPDIR/filtered.json" \
+          --all-metadata "$TMPDIR/all.json" \
+          --crate ${lib.escapeShellArg crate} \
+          --triple ${triple} \
+          --license-texts ${texts} \
+          --out "$out"
+        rustStd=${craneLib.rustc}/share/doc/rust/COPYRIGHT-library.html
+        [ -s "$rustStd" ] || { echo "forge notices: the toolchain has no $rustStd" >&2; exit 1; }
+        mkdir -p "$out/toolchain/rust"
+        cp "$rustStd" "$out/toolchain/rust/COPYRIGHT-library.html"
+      ''
+      + toolchain;
+    };
+
   # `files` checked at evaluation, for every target it names: each name a
   # known target, each entry `{ source; notices; }` with `notices` a list, at
   # a relative path with no empty, `.` or `..` component, and on, under or
@@ -87,16 +227,6 @@ let
       unknown = builtins.filter (name: !(builtins.elem name knownTargets)) (builtins.attrNames files);
       # `a` is `b`, lies under it, or lies above it.
       overlaps = a: b: a == b || lib.hasPrefix "${b}/" a || lib.hasPrefix "${a}/" b;
-      badPath =
-        path:
-        builtins.any (
-          component:
-          builtins.elem component [
-            ""
-            "."
-            ".."
-          ]
-        ) (lib.splitString "/" path);
       checkEntry =
         target: path: entry:
         let
@@ -108,7 +238,7 @@ let
             ]
           );
         in
-        if badPath path then
+        if badPath lib path then
           throw "${at}: the path must be relative, with no empty, `.` or `..` component"
         else if !builtins.isAttrs entry then
           throw "${at}: an entry is `{ source; notices; }`"
@@ -158,7 +288,7 @@ let
       builtins.all (target: checkTarget target files.${target}) (builtins.attrNames files);
 in
 {
-  inherit portableDarwin;
+  inherit portableDarwin notices;
 
   # The Cargo workspace at `root`, its crates under `crateDir`, built for
   # `system` with `pkgs`.
@@ -195,15 +325,16 @@ in
       craneLib = (inputs.crane.mkLib pkgs).overrideToolchain buildToolchain;
       # `cargo fmt` reads the project's nightly rustfmt options.
       fmtCraneLib = (inputs.crane.mkLib pkgs).overrideToolchain toolchain;
+      # Keep the sources and fixtures each crate embeds or reads (templates,
+      # SurrealQL, guides) beside the cargo files: all of its `src/` and `tests/`.
+      sourceFilter =
+        path: type:
+        craneLib.filterCargoSources path type
+        || builtins.match ".*/${pkgs.lib.escapeRegex crateDir}/[^/]+/(src|tests)/.*" path != null;
       src = pkgs.lib.cleanSourceWith {
         name = "source";
         src = pkgs.lib.cleanSource root;
-        # Keep the sources and fixtures each crate embeds or reads (templates,
-        # SurrealQL, guides) beside the cargo files: all of its `src/` and `tests/`.
-        filter =
-          path: type:
-          craneLib.filterCargoSources path type
-          || builtins.match ".*/${pkgs.lib.escapeRegex crateDir}/[^/]+/(src|tests)/.*" path != null;
+        filter = sourceFilter;
       };
       commonArgs = {
         inherit src;
@@ -328,6 +459,7 @@ in
         buildToolchain
         craneLib
         fmtCraneLib
+        sourceFilter
         src
         commonArgs
         cargoArtifacts
@@ -379,7 +511,9 @@ in
   # the piece's set; without it, the crate's own `[package.metadata.np]
   # targets` in its `Cargo.toml`; with neither, every archive this system
   # offers. `files` adds declared files to each prefix, keyed by target and
-  # then by path in the prefix.
+  # then by path in the prefix. Each prefix holds the crate's licence
+  # notices for its target in `share/licenses/<crate>/`; `release.notices`
+  # are those of every selected target, buildable on any system.
   cli =
     {
       workspace,
@@ -456,6 +590,44 @@ in
         else
           lib.getAttrs (builtins.filter (name: offered ? ${name}) chosen) offered;
 
+      # The licence notices, built on this system for any triple: they need
+      # only `cargo metadata` and the vendored sources. The source keeps the
+      # licence files the workspace filter leaves out, and the crate's own
+      # `license-file`.
+      rootToml = builtins.fromTOML (builtins.readFile (workspace.root + "/Cargo.toml"));
+      licenseFile = manifest.toml.package.license-file or null;
+      ownFile =
+        if builtins.isString licenseFile then
+          [ (toString (workspace.root + "/${dirOf manifest.path}/${licenseFile}")) ]
+        else if licenseFile == { workspace = true; } && rootToml ? workspace.package.license-file then
+          [ (toString (workspace.root + "/${rootToml.workspace.package.license-file}")) ]
+        else
+          [ ];
+      noticesSrc = lib.cleanSourceWith {
+        name = "source";
+        src = lib.cleanSource workspace.root;
+        filter =
+          path: type:
+          workspace.sourceFilter path type || licenceName lib (baseNameOf path) || builtins.elem path ownFile;
+      };
+      licenseTexts = licenseTextsOf lib workspace;
+      noticesFor =
+        triple:
+        notices {
+          inherit (workspace) craneLib;
+          src = noticesSrc;
+          inherit crate triple licenseTexts;
+        };
+      # Every selected target's, on every system.
+      releaseNotices = lib.genAttrs (
+        if unknown != [ ] then
+          throw "forge rust.cli: unknown release target: ${builtins.concatStringsSep ", " unknown}"
+        else if chosen == null then
+          knownTargets
+        else
+          lib.unique chosen
+      ) (target: noticesFor targetTriples.${target});
+
       # The build system's own target: `package` takes its files.
       native = nativeTargets.${system} or null;
       where = "forge rust.cli: `files` for ${crate}";
@@ -486,14 +658,41 @@ in
         else
           files;
 
-      # A prefix: `build`'s `bin/`, then each declared file at its path. A
-      # `runCommand` has no fixup phase, so nothing is stripped or rewritten.
-      # Copies dereference links and keep the executable bit; a path the
-      # build already wrote is refused, as are paths under a file.
+      # A prefix: `build`'s `bin/`, `noticesOf` in `share/licenses/<crate>/`,
+      # then each declared file at its path, its notices appended to
+      # `THIRD-PARTY-NOTICES` under its path. A `runCommand` has no fixup
+      # phase, so nothing is stripped or rewritten. Copies dereference links
+      # and keep the executable bit; a path the build already wrote is
+      # refused, as are paths under a file.
       assemble =
-        target: build:
+        noticesOf: target: build:
         let
           entries = checkedFiles.${target} or { };
+          licences = "$out/share/licenses/${crate}";
+          rule = lib.fixedWidthString 75 "-" "";
+          declaredNotices =
+            lib.optionalString (entries != { }) ''
+              printf '\nDeclared files\n==============\n' >> "${licences}/THIRD-PARTY-NOTICES"
+            ''
+            + lib.concatMapStrings (
+              path:
+              let
+                files = entries.${path}.notices;
+              in
+              ''
+                printf '\n%s\n%s\n%s\n\n' ${rule} ${lib.escapeShellArg path} ${rule} >> "${licences}/THIRD-PARTY-NOTICES"
+              ''
+              + (
+                if files == [ ] then
+                  ''
+                    printf '%s\n' ${lib.escapeShellArg "Under ${crate}'s own licence."} >> "${licences}/THIRD-PARTY-NOTICES"
+                  ''
+                else
+                  lib.concatMapStrings (file: ''
+                    notice ${lib.escapeShellArg "${file}"}
+                  '') files
+              )
+            ) (builtins.attrNames entries);
         in
         pkgs.runCommand "${crate}-${args.version}"
           {
@@ -524,13 +723,22 @@ in
                 chmod -R u+w "$dest"
               }
 
+              # A notice's text, ended by a newline.
+              notice() {
+                cat "$1" >> "${licences}/THIRD-PARTY-NOTICES"
+                [ -z "$(tail -c 1 "$1")" ] || echo >> "${licences}/THIRD-PARTY-NOTICES"
+              }
+
               mkdir -p $out
               cp -RL ${build}/bin $out/bin
+              mkdir -p $out/share/licenses
+              cp -RL ${noticesOf} ${licences}
               chmod -R u+w $out
             ''
             + lib.concatMapStrings (path: ''
               place ${lib.escapeShellArg path} ${lib.escapeShellArg "${entries.${path}.source}"}
             '') (builtins.attrNames entries)
+            + declaredNotices
           );
     in
     {
@@ -538,8 +746,13 @@ in
         if native == null && files != { } then
           throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
         else
-          assemble (if native == null then system else native) (craneLib.buildPackage args);
-      release.targets = builtins.seq checkedFiles (builtins.mapAttrs assemble selected);
+          assemble (noticesFor pkgs.stdenv.hostPlatform.rust.rustcTarget) (
+            if native == null then system else native
+          ) (craneLib.buildPackage args);
+      release.targets = builtins.seq checkedFiles (
+        builtins.mapAttrs (target: assemble releaseNotices.${target} target) selected
+      );
+      release.notices = releaseNotices;
     };
 
   # A server crate: built, released by no target.
