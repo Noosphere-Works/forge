@@ -78,6 +78,18 @@ let
     windows-x86_64 = "x86_64-pc-windows-gnu";
   };
 
+  # The kinds a CLI generates with its hidden `--generate <kind>`, named in
+  # its `[package.metadata.np] generate`, each with its path in the prefix:
+  # where nixpkgs' `installShellFiles` installs a man page and completions.
+  generatedPaths = crate: {
+    man = "share/man/man1/${crate}.1";
+    complete-bash = "share/bash-completion/completions/${crate}.bash";
+    complete-zsh = "share/zsh/site-functions/_${crate}";
+    complete-fish = "share/fish/vendor_completions.d/${crate}.fish";
+    complete-powershell = "share/powershell/${crate}.ps1";
+    complete-elvish = "share/elvish/lib/${crate}.elv";
+  };
+
   # A path with an empty, `.` or `..` component, or none at all.
   badPath =
     lib: path:
@@ -513,7 +525,9 @@ in
   # offers. `files` adds declared files to each prefix, keyed by target and
   # then by path in the prefix. Each prefix holds the crate's licence
   # notices for its target in `share/licenses/<crate>/`; `release.notices`
-  # are those of every selected target, buildable on any system.
+  # are those of every selected target, buildable on any system. A crate
+  # whose manifest lists `[package.metadata.np] generate` kinds ships, in
+  # every prefix, what its native build prints for `--generate <kind>`.
   cli =
     {
       workspace,
@@ -628,14 +642,75 @@ in
           lib.unique chosen
       ) (target: noticesFor targetTriples.${target});
 
+      # The crate built for the build system, as `package` ships it.
+      nativeBuild = craneLib.buildPackage args;
+
+      # `[package.metadata.np] generate`: the kinds the CLI answers with its
+      # hidden `--generate <kind>`, or none without the key.
+      kinds = builtins.attrNames (generatedPaths crate);
+      validKinds = builtins.concatStringsSep ", " kinds;
+      wanted = manifest.toml.package.metadata.np.generate or null;
+      generateWhere = "forge rust.cli: `[package.metadata.np] generate` in ${manifest.path}";
+      generate =
+        if wanted == null then
+          [ ]
+        else if !(builtins.isList wanted && builtins.all builtins.isString wanted) then
+          throw "${generateWhere} must be a list of kinds from: ${validKinds}"
+        else if wanted == [ ] then
+          throw "${generateWhere} is empty: list one or more of ${validKinds}, or remove it to ship no man page or completions"
+        else
+          let
+            unknownKinds = builtins.filter (kind: !(builtins.elem kind kinds)) wanted;
+            repeated = builtins.filter (
+              kind: builtins.length (builtins.filter (other: other == kind) wanted) > 1
+            ) (lib.unique wanted);
+          in
+          if unknownKinds != [ ] then
+            throw "${generateWhere}: unknown kind ${builtins.concatStringsSep ", " unknownKinds}; the kinds are ${validKinds}"
+          else if repeated != [ ] then
+            throw "${generateWhere} lists ${builtins.concatStringsSep ", " repeated} more than once"
+          else
+            wanted;
+      # Each kind's text, from the native build once for every prefix: it
+      # depends on the clap definition, not the target, so no target binary
+      # runs. A kind whose run exits non-zero or prints nothing fails the
+      # build; every such kind is named.
+      generated = pkgs.runCommand "${crate}-generated-${args.version}" { } (
+        ''
+          run() {
+            dest=$out/$2
+            mkdir -p "''${dest%/*}"
+            if HOME=$TMPDIR ${nativeBuild}/bin/${crate} --generate "$1" > "$dest"; then
+              [ -s "$dest" ] || echo "  $1: printed nothing" >> "$TMPDIR/failed"
+            else
+              echo "  $1: exited with status $?" >> "$TMPDIR/failed"
+            fi
+          }
+
+        ''
+        + lib.concatMapStrings (kind: ''
+          run ${kind} ${lib.escapeShellArg (generatedPaths crate).${kind}}
+        '') generate
+        + ''
+          if [ -s "$TMPDIR/failed" ]; then
+            echo "forge rust.cli: ${crate} --generate <kind> must print the text and exit 0 for each kind ${manifest.path} lists under [package.metadata.np] generate:" >&2
+            cat "$TMPDIR/failed" >&2
+            exit 1
+          fi
+        ''
+      );
+
       # The build system's own target: `package` takes its files.
       native = nativeTargets.${system} or null;
       where = "forge rust.cli: `files` for ${crate}";
       # The paths forge writes in a target's prefix.
-      owned = target: [
-        (if target == "windows-x86_64" then "bin/${crate}.exe" else "bin/${crate}")
-        "share/licenses/${crate}"
-      ];
+      owned =
+        target:
+        [
+          (if target == "windows-x86_64" then "bin/${crate}.exe" else "bin/${crate}")
+          "share/licenses/${crate}"
+        ]
+        ++ map (kind: (generatedPaths crate).${kind}) generate;
       # `files`, once every target this system builds has a key and every
       # entry passes `checkFiles`. `{ }` declares nothing for any target.
       missing = builtins.filter (target: !(files ? ${target})) (
@@ -659,7 +734,7 @@ in
           files;
 
       # A prefix: `build`'s `bin/`, `noticesOf` in `share/licenses/<crate>/`,
-      # then each declared file at its path, its notices appended to
+      # the generated files, then each declared file at its path, its notices appended to
       # `THIRD-PARTY-NOTICES` under its path. A `runCommand` has no fixup
       # phase, so nothing is stripped or rewritten. Copies dereference links
       # and keep the executable bit; a path the build already wrote is
@@ -699,6 +774,8 @@ in
             passthru = {
               binary = build;
               inherit (args) version;
+              # The generated files alone, or null without `generate`.
+              generated = if generate == [ ] then null else generated;
             };
             meta.mainProgram = crate;
           }
@@ -733,6 +810,11 @@ in
               cp -RL ${build}/bin $out/bin
               mkdir -p $out/share/licenses
               cp -RL ${noticesOf} ${licences}
+            ''
+            + lib.optionalString (generate != [ ]) ''
+              cp -RL ${generated}/. $out/
+            ''
+            + ''
               chmod -R u+w $out
             ''
             + lib.concatMapStrings (path: ''
@@ -748,9 +830,11 @@ in
         else
           assemble (noticesFor pkgs.stdenv.hostPlatform.rust.rustcTarget) (
             if native == null then system else native
-          ) (craneLib.buildPackage args);
+          ) nativeBuild;
       release.targets = builtins.seq checkedFiles (
-        builtins.mapAttrs (target: assemble releaseNotices.${target} target) selected
+        builtins.seq generate (
+          builtins.mapAttrs (target: assemble releaseNotices.${target} target) selected
+        )
       );
       release.notices = releaseNotices;
     };

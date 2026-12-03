@@ -58,8 +58,9 @@
 
           drvPaths = attrs: builtins.all (drv: builtins.isString drv.drvPath) (builtins.attrValues attrs);
 
-          # `fixture/`, a Cargo workspace (`crate/tool`, a CLI; `crate/declared`,
-          # a CLI that declares its release targets; `crate/shared`, a library)
+          # `fixture/`, a Cargo workspace (`crate/tool`, a CLI that generates
+          # every kind; `crate/declared`, a CLI that declares its release
+          # targets and kinds it answers badly; `crate/shared`, a library)
           # and a bun workspace (`package/api`, a backend; `package/shared`, a
           # library).
           root = ./fixture;
@@ -117,6 +118,16 @@
                   inherit crate;
                 }).release.targets
             );
+          # The same, for `package`.
+          refusedPackage =
+            crate:
+            builtins.tryEval
+              (rust.cli {
+                workspace = workspace // {
+                  root = root + "/invalid";
+                };
+                inherit crate;
+              }).package.drvPath;
           unknownTarget = builtins.tryEval (
             builtins.attrNames
               (rust.cli {
@@ -201,6 +212,8 @@
               windows-x86_64."bin/tool.exe" = declaredFile helper;
             };
             under-licenses = everyTarget { "share/licenses/tool/extra" = declaredFile helper; };
+            on-generated = everyTarget { "share/man/man1/tool.1" = declaredFile helper; };
+            above-generated = everyTarget { "share/zsh" = declaredFile data; };
             above-licenses = everyTarget { "share" = declaredFile data; };
             declared-overlap = everyTarget {
               "libexec/tool" = declaredFile data;
@@ -393,17 +406,22 @@
         {
           checks = {
             # `tool` builds at its manifest's version and runs. Its prefix
-            # holds `bin/tool` and its notices: no third-party package, no
-            # licence of its own (it declares none), and the Rust standard
-            # library's.
+            # holds `bin/tool`, its notices (no third-party package, no
+            # licence of its own as it declares none, and the Rust standard
+            # library's), and what its `--generate <kind>` prints for each
+            # kind at nixpkgs' install path.
             rust-tool =
               assert expect "rust-tool version" tool.package.version "0.1.0";
               pkgs.runCommand "rust-tool" { } ''
                 version=$(${tool.package}/bin/tool --version)
                 [ "$version" = "tool 0.1.0" ] || { echo "tool --version printed: $version" >&2; exit 1; }
                 layout=$(cd ${tool.package} && find . | LC_ALL=C sort | tr '\n' ' ')
-                expected=". ./bin ./bin/tool ./share ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html "
+                expected=". ./bin ./bin/tool ./share ./share/bash-completion ./share/bash-completion/completions ./share/bash-completion/completions/tool.bash ./share/elvish ./share/elvish/lib ./share/elvish/lib/tool.elv ./share/fish ./share/fish/vendor_completions.d ./share/fish/vendor_completions.d/tool.fish ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html ./share/man ./share/man/man1 ./share/man/man1/tool.1 ./share/powershell ./share/powershell/tool.ps1 ./share/zsh ./share/zsh/site-functions ./share/zsh/site-functions/_tool "
                 [ "$layout" = "$expected" ] || { echo "tool's prefix holds: $layout" >&2; exit 1; }
+                for generated in man:share/man/man1/tool.1 complete-bash:share/bash-completion/completions/tool.bash complete-zsh:share/zsh/site-functions/_tool complete-fish:share/fish/vendor_completions.d/tool.fish complete-powershell:share/powershell/tool.ps1 complete-elvish:share/elvish/lib/tool.elv; do
+                  [ "$(cat ${tool.package}/''${generated#*:})" = "tool generated ''${generated%%:*}" ] \
+                    || { echo "''${generated#*:} does not hold tool's ''${generated%%:*}" >&2; exit 1; }
+                done
                 grep -qx 'tool is built from no third-party package.' ${tool.package}/share/licenses/tool/THIRD-PARTY-NOTICES \
                   || { echo "tool's notices list a package" >&2; exit 1; }
                 touch $out
@@ -470,6 +488,19 @@
 
             # Without the workspace's table, the build fails naming the
             # textless package, and only it.
+            # A generator that prints nothing for one kind and exits 1 for
+            # another fails, naming both and not the kind it answers.
+            rust-generate-failing =
+              pkgs.runCommand "rust-generate-failing"
+                { failed = pkgs.testers.testBuildFailure declared.package.generated; }
+                ''
+                  log=$failed/testBuildFailure.log
+                  grep -qxF '  man: printed nothing' $log || { cat $log >&2; exit 1; }
+                  grep -qxF '  complete-bash: exited with status 1' $log || { cat $log >&2; exit 1; }
+                  ! grep -qF 'complete-zsh' $log || { cat $log >&2; exit 1; }
+                  touch $out
+                '';
+
             rust-notices-missing =
               pkgs.runCommand "rust-notices-missing" { failed = pkgs.testers.testBuildFailure noticesMissing; }
                 ''
@@ -514,6 +545,29 @@
               assert expect "rust-release-targets declared empty" (refused "empty").success false;
               assert expect "rust-release-targets declared scalar" (refused "scalar").success false;
               assert expect "rust-release-targets declared unknown" (refused "strange").success false;
+              # `[package.metadata.np] generate`: an empty list, a scalar, an
+              # unknown kind or a repeated one stops evaluation of `package`
+              # and of the targets; a crate without the key generates nothing.
+              assert expect "rust-release-targets generate refused"
+                (map
+                  (crate: {
+                    targets = (refused crate).success;
+                    package = (refusedPackage crate).success;
+                  })
+                  [
+                    "generate-empty"
+                    "generate-scalar"
+                    "generate-unknown"
+                    "generate-duplicate"
+                  ]
+                )
+                (
+                  builtins.genList (_: {
+                    targets = false;
+                    package = false;
+                  }) 4
+                );
+              assert expect "rust-release-targets no generate" noticed.package.generated null;
               # Declared files: every refusal on every system; on a system
               # with a target of its own, a full `files` evaluates, and
               # `{ }` for every target leaves `package` as it is without
@@ -604,7 +658,7 @@
             rust-tool-files = pkgs.runCommand "rust-tool-files" { } ''
               cd ${toolWithFiles.package}
               layout=$(find . | LC_ALL=C sort | tr '\n' ' ')
-              expected=". ./bin ./bin/tool ./libexec ./libexec/tool ./libexec/tool/helper ./share ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html ./share/tool ./share/tool/data.txt ./share/tool/link.txt "
+              expected=". ./bin ./bin/tool ./libexec ./libexec/tool ./libexec/tool/helper ./share ./share/bash-completion ./share/bash-completion/completions ./share/bash-completion/completions/tool.bash ./share/elvish ./share/elvish/lib ./share/elvish/lib/tool.elv ./share/fish ./share/fish/vendor_completions.d ./share/fish/vendor_completions.d/tool.fish ./share/licenses ./share/licenses/tool ./share/licenses/tool/THIRD-PARTY-NOTICES ./share/licenses/tool/toolchain ./share/licenses/tool/toolchain/rust ./share/licenses/tool/toolchain/rust/COPYRIGHT-library.html ./share/man ./share/man/man1 ./share/man/man1/tool.1 ./share/powershell ./share/powershell/tool.ps1 ./share/tool ./share/tool/data.txt ./share/tool/link.txt ./share/zsh ./share/zsh/site-functions ./share/zsh/site-functions/_tool "
               [ "$layout" = "$expected" ] || { echo "the prefix holds: $layout" >&2; exit 1; }
               [ -z "$(find . -type l)" ] || { echo "the prefix holds a symlink" >&2; exit 1; }
               [ -x libexec/tool/helper ] || { echo "libexec/tool/helper is not executable" >&2; exit 1; }

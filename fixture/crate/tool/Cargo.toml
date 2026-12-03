@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 shared = { path = "../shared" }
+
+[package.metadata.np]
+generate = ["man", "complete-bash", "complete-zsh", "complete-fish", "complete-powershell", "complete-elvish"]
