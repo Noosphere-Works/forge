@@ -32,8 +32,134 @@ let
       cargoExtraArgs = "--locked --package ${crate}";
       cargoTestExtraArgs = "--package ${crate}";
     };
+
+  # The Darwin recipe, as attributes to merge into a derivation's arguments:
+  # in each of `binaries` (paths relative to `$out`) the store's libiconv is
+  # relinked to macOS's own, the build fails if one still links a Nix store
+  # library, and `autoSignDarwinBinariesHook` re-signs them after the
+  # relink. The attributes replace `nativeBuildInputs` and `postFixup`.
+  portableDarwin =
+    { pkgs, binaries }:
+    {
+      nativeBuildInputs = [ pkgs.darwin.autoSignDarwinBinariesHook ];
+      postFixup = builtins.concatStringsSep "" (
+        map (binary: ''
+          for library in $(otool -L "$out/${binary}" | awk '/\/nix\/store\/.*\/libiconv/ { print $1 }'); do
+            install_name_tool -change "$library" /usr/lib/libiconv.2.dylib "$out/${binary}"
+          done
+
+          if otool -L "$out/${binary}" | tail -n +2 | grep -q /nix/store/; then
+            echo "$out/${binary} still links a Nix store library:" >&2
+            otool -L "$out/${binary}" >&2
+            exit 1
+          fi
+        '') binaries
+      );
+    };
+
+  # Every release target forge knows, and each build system's own target,
+  # whose files `package` takes.
+  knownTargets = [
+    "darwin-aarch64"
+    "darwin-x86_64"
+    "linux-x86_64"
+    "windows-x86_64"
+  ];
+  nativeTargets = {
+    x86_64-linux = "linux-x86_64";
+    aarch64-darwin = "darwin-aarch64";
+  };
+
+  # `files` checked at evaluation, for every target it names: each name a
+  # known target, each entry `{ source; notices; }` with `notices` a list, at
+  # a relative path with no empty, `.` or `..` component, and on, under or
+  # above no other declared path of that target nor one forge writes there
+  # (`owned target`). It returns `true`, or stops evaluation naming what is
+  # wrong.
+  checkFiles =
+    {
+      lib,
+      files,
+      owned,
+      where,
+    }:
+    let
+      unknown = builtins.filter (name: !(builtins.elem name knownTargets)) (builtins.attrNames files);
+      # `a` is `b`, lies under it, or lies above it.
+      overlaps = a: b: a == b || lib.hasPrefix "${b}/" a || lib.hasPrefix "${a}/" b;
+      badPath =
+        path:
+        builtins.any (
+          component:
+          builtins.elem component [
+            ""
+            "."
+            ".."
+          ]
+        ) (lib.splitString "/" path);
+      checkEntry =
+        target: path: entry:
+        let
+          at = "${where}: ${target} \"${path}\"";
+          extra = builtins.attrNames (
+            builtins.removeAttrs entry [
+              "source"
+              "notices"
+            ]
+          );
+        in
+        if badPath path then
+          throw "${at}: the path must be relative, with no empty, `.` or `..` component"
+        else if !builtins.isAttrs entry then
+          throw "${at}: an entry is `{ source; notices; }`"
+        else if extra != [ ] then
+          throw "${at}: unknown attribute ${builtins.concatStringsSep ", " extra}; an entry is `{ source; notices; }`"
+        else if !(entry ? source) then
+          throw "${at}: has no `source`"
+        else if !(entry ? notices) then
+          throw "${at}: has no `notices`: list the files whose text covers it, or `[ ]` when it is under the CLI's own licence"
+        else if !builtins.isList entry.notices then
+          throw "${at}: `notices` must be a list of files"
+        else
+          true;
+      checkTarget =
+        target: entries:
+        let
+          paths = builtins.attrNames entries;
+          ownedClashes = builtins.concatMap (
+            path:
+            map (own: "\"${path}\" and forge's \"${own}\"") (builtins.filter (overlaps path) (owned target))
+          ) paths;
+          # Each pair once: a path against the paths after it.
+          declaredClashes = builtins.concatLists (
+            lib.imap0 (
+              i: path:
+              map (other: "\"${path}\" and \"${other}\"") (
+                builtins.filter (overlaps path) (lib.drop (i + 1) paths)
+              )
+            ) paths
+          );
+          clashes = ownedClashes ++ declaredClashes;
+        in
+        if !builtins.isAttrs entries then
+          throw "${where}: ${target} must be an attribute set of archive paths"
+        else if !builtins.all (path: checkEntry target path entries.${path}) paths then
+          false
+        else if clashes != [ ] then
+          throw "${where}: ${target}: ${builtins.concatStringsSep "; " clashes}: a declared path may not lie on, under or above another declared path or one forge writes"
+        else
+          true;
+    in
+    if !builtins.isAttrs files then
+      throw "${where}: must be an attribute set keyed by release target"
+    else if unknown != [ ] then
+      throw "${where}: unknown release target ${builtins.concatStringsSep ", " unknown}; the targets are ${builtins.concatStringsSep ", " knownTargets}"
+    else
+      builtins.all (target: checkTarget target files.${target}) (builtins.attrNames files);
 in
 {
+  inherit portableDarwin;
+
   # The Cargo workspace at `root`, its crates under `crateDir`, built for
   # `system` with `pkgs`.
   workspace =
@@ -249,14 +375,17 @@ in
     };
 
   # A command-line crate: its build, and the portable binaries it ships
-  # on this build system. `targets` is the piece's set; without it, the
-  # crate's own `[package.metadata.np] targets` in its `Cargo.toml`; with
-  # neither, every archive this system offers.
+  # on this build system, each assembled as an install prefix. `targets` is
+  # the piece's set; without it, the crate's own `[package.metadata.np]
+  # targets` in its `Cargo.toml`; with neither, every archive this system
+  # offers. `files` adds declared files to each prefix, keyed by target and
+  # then by path in the prefix.
   cli =
     {
       workspace,
       crate,
       targets ? null,
+      files ? { },
     }:
     let
       inherit (workspace)
@@ -267,6 +396,7 @@ in
         musl
         appleX86
         ;
+      inherit (pkgs) lib;
       manifest = crateManifest workspace crate;
       args = pieceArgs workspace crate manifest;
       # The cross targets build the crate's own dependencies, so no other
@@ -279,22 +409,12 @@ in
         );
       };
       # A Darwin binary that runs without Nix: macOS's libiconv, then re-signed.
-      portableDarwin =
+      darwinArgs =
         build:
         build
-        // {
-          nativeBuildInputs = [ pkgs.darwin.autoSignDarwinBinariesHook ];
-          postFixup = ''
-            for library in $(otool -L "$out/bin/${crate}" | awk '/\/nix\/store\/.*\/libiconv/ { print $1 }'); do
-              install_name_tool -change "$library" /usr/lib/libiconv.2.dylib "$out/bin/${crate}"
-            done
-
-            if otool -L "$out/bin/${crate}" | tail -n +2 | grep -q /nix/store/; then
-              echo "$out/bin/${crate} still links a Nix store library:" >&2
-              otool -L "$out/bin/${crate}" >&2
-              exit 1
-            fi
-          '';
+        // portableDarwin {
+          inherit pkgs;
+          binaries = [ "bin/${crate}" ];
         };
       offered =
         if system == "x86_64-linux" then
@@ -304,20 +424,14 @@ in
           }
         else if system == "aarch64-darwin" then
           {
-            darwin-aarch64 = craneLib.buildPackage (portableDarwin args);
+            darwin-aarch64 = craneLib.buildPackage (darwinArgs args);
             darwin-x86_64 = appleX86.craneLib.buildPackage (
-              portableDarwin (appleX86.commonArgs // crossArgs appleX86)
+              darwinArgs (appleX86.commonArgs // crossArgs appleX86)
             );
           }
         else
           { };
-      known = {
-        darwin-aarch64 = null;
-        darwin-x86_64 = null;
-        linux-x86_64 = null;
-        windows-x86_64 = null;
-      };
-      valid = builtins.concatStringsSep ", " (builtins.attrNames known);
+      valid = builtins.concatStringsSep ", " knownTargets;
       declared = manifest.toml.package.metadata.np.targets or null;
       # The argument wins over the manifest's declaration.
       chosen =
@@ -331,18 +445,101 @@ in
           throw "forge rust.cli: `[package.metadata.np] targets` in ${manifest.path} is empty, so the CLI would release nothing: list one or more of ${valid}, or remove it to release every target"
         else
           declared;
-      unknown = builtins.filter (name: !(known ? ${name})) (if chosen == null then [ ] else chosen);
+      unknown = builtins.filter (name: !(builtins.elem name knownTargets)) (
+        if chosen == null then [ ] else chosen
+      );
       selected =
         if unknown != [ ] then
           throw "forge rust.cli: unknown release target: ${builtins.concatStringsSep ", " unknown}"
         else if chosen == null then
           offered
         else
-          pkgs.lib.getAttrs (builtins.filter (name: offered ? ${name}) chosen) offered;
+          lib.getAttrs (builtins.filter (name: offered ? ${name}) chosen) offered;
+
+      # The build system's own target: `package` takes its files.
+      native = nativeTargets.${system} or null;
+      where = "forge rust.cli: `files` for ${crate}";
+      # The paths forge writes in a target's prefix.
+      owned = target: [
+        (if target == "windows-x86_64" then "bin/${crate}.exe" else "bin/${crate}")
+        "share/licenses/${crate}"
+      ];
+      # `files`, once every target this system builds has a key and every
+      # entry passes `checkFiles`. `{ }` declares nothing for any target.
+      missing = builtins.filter (target: !(files ? ${target})) (
+        lib.unique (builtins.attrNames selected ++ lib.optional (native != null) native)
+      );
+      checkedFiles =
+        if files == { } then
+          files
+        else if !builtins.isAttrs files then
+          throw "${where}: must be an attribute set keyed by release target"
+        else if missing != [ ] then
+          throw "${where}: no key for ${builtins.concatStringsSep ", " missing}, which ${system} builds; give `{ }` for a target with nothing extra"
+        else if
+          checkFiles {
+            inherit lib files owned;
+            inherit where;
+          }
+        then
+          files
+        else
+          files;
+
+      # A prefix: `build`'s `bin/`, then each declared file at its path. A
+      # `runCommand` has no fixup phase, so nothing is stripped or rewritten.
+      # Copies dereference links and keep the executable bit; a path the
+      # build already wrote is refused, as are paths under a file.
+      assemble =
+        target: build:
+        let
+          entries = checkedFiles.${target} or { };
+        in
+        pkgs.runCommand "${crate}-${args.version}"
+          {
+            passthru = {
+              binary = build;
+              inherit (args) version;
+            };
+            meta.mainProgram = crate;
+          }
+          (
+            ''
+              place() {
+                dest="$out/$1"
+                if [ -e "$dest" ] || [ -L "$dest" ]; then
+                  echo "forge rust.cli: ${target} \"$1\" is a path the build already wrote" >&2
+                  exit 1
+                fi
+                parent=''${dest%/*}
+                while [ "$parent" != "$out" ]; do
+                  if [ -e "$parent" ] && [ ! -d "$parent" ]; then
+                    echo "forge rust.cli: ${target} \"$1\" lies under the file ''${parent#"$out/"}" >&2
+                    exit 1
+                  fi
+                  parent=''${parent%/*}
+                done
+                mkdir -p "''${dest%/*}"
+                cp -RL "$2" "$dest"
+                chmod -R u+w "$dest"
+              }
+
+              mkdir -p $out
+              cp -RL ${build}/bin $out/bin
+              chmod -R u+w $out
+            ''
+            + lib.concatMapStrings (path: ''
+              place ${lib.escapeShellArg path} ${lib.escapeShellArg "${entries.${path}.source}"}
+            '') (builtins.attrNames entries)
+          );
     in
     {
-      package = craneLib.buildPackage args;
-      release.targets = selected;
+      package =
+        if native == null && files != { } then
+          throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
+        else
+          assemble (if native == null then system else native) (craneLib.buildPackage args);
+      release.targets = builtins.seq checkedFiles (builtins.mapAttrs assemble selected);
     };
 
   # A server crate: built, released by no target.

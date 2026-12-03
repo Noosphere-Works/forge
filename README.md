@@ -122,7 +122,28 @@ Every recipe builds with the `pkgs` you pass, for the `system` you pass. forge b
 
 Each piece builds `--locked --package <crate>` from the whole workspace with `cargoArtifacts`, versioned from `<crateDir>/<crate>/Cargo.toml` at evaluation time (`0.0.0` when the crate inherits the workspace's version):
 
-- `lib.rust.cli { workspace, crate, targets ? }` returns `{ package, release.targets }`. `targets` is the piece's set of archives. `release.targets` are those this build system offers: `linux-x86_64` (static musl) and `windows-x86_64` (mingw) on `x86_64-linux`, `darwin-aarch64` and `darwin-x86_64` (cross-compiled to `x86_64-apple-darwin`) on `aarch64-darwin` (the store's libiconv relinked to macOS's own and the binary re-signed, so it runs without Nix), none elsewhere. A name this system does not build is left out. Without `targets`, the crate's own `Cargo.toml` selects them under `[package.metadata.np] targets = ["linux-x86_64", "darwin-aarch64"]`; with neither, every archive this system offers. An unknown name, an empty list or a value that is not a list of strings stops evaluation. Expose them under `legacyPackages`, which `nix flake check` neither builds nor recurses into.
+- `lib.rust.cli { workspace, crate, targets ? null, files ? { } }` returns `{ package, release.targets }`. `targets` is the piece's set of archives. `release.targets` are those this build system offers: `linux-x86_64` (static musl) and `windows-x86_64` (mingw) on `x86_64-linux`, `darwin-aarch64` and `darwin-x86_64` (cross-compiled to `x86_64-apple-darwin`) on `aarch64-darwin` (the store's libiconv relinked to macOS's own and the binary re-signed, so it runs without Nix, as `lib.rust.portableDarwin` below), none elsewhere. A name this system does not build is left out. Without `targets`, the crate's own `Cargo.toml` selects them under `[package.metadata.np] targets = ["linux-x86_64", "darwin-aarch64"]`; with neither, every archive this system offers. An unknown name, an empty list or a value that is not a list of strings stops evaluation. Expose them under `legacyPackages`, which `nix flake check` neither builds nor recurses into.
+- `package` and each `release.targets.<target>` are install prefixes: `bin/<crate>` (`bin/<crate>.exe` on Windows; every binary crane installs), then the declared `files`. They are assembled with `runCommand`, so nothing is stripped, shebang-patched or re-signed after the build. The crane build itself is `passthru.binary` (a hand-built target that read `release.targets.<target>.cargoArtifacts` reads `.binary.cargoArtifacts`), and `passthru.version` is the crate's version. `package` takes the build system's own target's files: `linux-x86_64` on `x86_64-linux`, `darwin-aarch64` on `aarch64-darwin`.
+- `files` is keyed by target, then by path in the prefix:
+
+  ```nix
+  files = {
+    darwin-aarch64 = {
+      "libexec/tool/helper" = {
+        source = "${inputs.toolbox.packages.aarch64-darwin.helper}/bin/helper";
+        notices = [ "${inputs.toolbox.packages.aarch64-darwin.helper}/share/licenses/helper/LICENSE" ];
+      };
+    };
+    darwin-x86_64 = { };
+  };
+  ```
+
+  - `{ }` declares nothing for any target. Otherwise every target this system builds, and its own target for `package`, needs a key (`{ }` for nothing extra); a missing key or an unknown target name stops evaluation, and so does non-empty `files` for `package` on a system with no target of its own.
+  - `source` is a path, a derivation or a string with context. A file is placed at the path; a directory's contents are copied under it. Copies dereference links and keep the executable bit, so the prefix holds no symlinks.
+  - `notices` is required: the files whose text covers the file, or `[ ]` when it is under the CLI's own licence. An entry with another attribute stops evaluation.
+  - A path is relative, with no empty, `.` or `..` component. `libexec/<crate>/` is the home for helper executables; `bin/<extra>` and `share/<crate>/` are allowed. forge owns `bin/<crate>` and `share/licenses/<crate>/`: a declared path on, under or above one of them, or on, under or above another declared path of that target, stops evaluation naming both. A path that lands on another binary crane installed fails the build.
+  - forge never rewrites or re-signs a declared file: the provider makes it portable (static musl on Linux; only system libraries, and signed, on macOS).
+- `lib.rust.portableDarwin { pkgs, binaries }` returns `{ nativeBuildInputs, postFixup }` to merge into a Darwin derivation's arguments (replacing its own of those two): each of `binaries`, paths relative to `$out` such as `[ "bin/helper" ]`, has the store's libiconv relinked to `/usr/lib/libiconv.2.dylib`, the build fails if one still links a `/nix/store` library, and `autoSignDarwinBinariesHook` re-signs it. `rust.cli` builds its Darwin targets with it.
 - `lib.rust.backend { workspace, crate }` returns `{ package }`.
 - `lib.rust.library { workspace, crate }` returns `{ package }`, which installs nothing.
 

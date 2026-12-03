@@ -125,6 +125,97 @@
                 targets = [ "riscv" ];
               }).release.targets
           );
+          # `tool` with declared files. `helper` is an executable file;
+          # `data` a directory holding a link, which the prefix holds as a
+          # regular file.
+          helper = pkgs.runCommand "helper" { } ''
+            mkdir -p $out/bin
+            printf 'helper\n' > $out/bin/helper
+            chmod +x $out/bin/helper
+          '';
+          data = pkgs.runCommand "data" { } ''
+            mkdir -p $out
+            printf 'data\n' > $out/data.txt
+            ln -s data.txt $out/link.txt
+          '';
+          declaredFile = source: {
+            inherit source;
+            notices = [ ];
+          };
+          # The same entries for every target forge knows.
+          everyTarget =
+            entries:
+            pkgs.lib.genAttrs [
+              "darwin-aarch64"
+              "darwin-x86_64"
+              "linux-x86_64"
+              "windows-x86_64"
+            ] (_: entries);
+          withFiles =
+            files:
+            rust.cli {
+              inherit workspace files;
+              crate = "tool";
+            };
+          toolWithFiles = withFiles (everyTarget {
+            "libexec/tool/helper" = declaredFile "${helper}/bin/helper";
+            "share/tool" = declaredFile data;
+          });
+          # Every target keyed, with nothing extra.
+          toolNothingExtra = withFiles (everyTarget { });
+          # `files` that `rust.cli` refuses: evaluating `package` or the
+          # target names stops.
+          filesRefused =
+            files:
+            let
+              cli = withFiles files;
+            in
+            !(builtins.tryEval (builtins.seq cli.package.drvPath (builtins.attrNames cli.release.targets)))
+            .success;
+          refusedFiles = {
+            # This system's own target, or another target it builds, unkeyed.
+            missing-native = builtins.removeAttrs (everyTarget { }) [
+              "darwin-aarch64"
+              "linux-x86_64"
+            ];
+            missing-cross = builtins.removeAttrs (everyTarget { }) [
+              "darwin-x86_64"
+              "windows-x86_64"
+            ];
+            unknown-target = everyTarget { } // {
+              riscv = { };
+            };
+            absolute = everyTarget { "/libexec/tool/helper" = declaredFile helper; };
+            empty-component = everyTarget { "libexec//helper" = declaredFile helper; };
+            dot = everyTarget { "libexec/./helper" = declaredFile helper; };
+            dot-dot = everyTarget { "../helper" = declaredFile helper; };
+            trailing-slash = everyTarget { "libexec/tool/" = declaredFile helper; };
+            on-binary = everyTarget { "bin/tool" = declaredFile helper; };
+            above-binary = everyTarget { "bin" = declaredFile helper; };
+            on-windows-binary = everyTarget { } // {
+              windows-x86_64."bin/tool.exe" = declaredFile helper;
+            };
+            under-licenses = everyTarget { "share/licenses/tool/extra" = declaredFile helper; };
+            above-licenses = everyTarget { "share" = declaredFile data; };
+            declared-overlap = everyTarget {
+              "libexec/tool" = declaredFile data;
+              "libexec/tool/helper" = declaredFile helper;
+            };
+            no-notices = everyTarget { "libexec/tool/helper".source = helper; };
+            scalar-notices = everyTarget {
+              "libexec/tool/helper" = {
+                source = helper;
+                notices = "LICENSE";
+              };
+            };
+            no-source = everyTarget { "libexec/tool/helper".notices = [ ]; };
+            unknown-attribute = everyTarget {
+              "libexec/tool/helper" = declaredFile helper // {
+                mode = "0755";
+              };
+            };
+            scalar = "libexec/tool/helper";
+          };
           shared = rust.library {
             inherit workspace;
             crate = "shared";
@@ -264,11 +355,14 @@
         {
           checks = {
             # `tool` builds at its manifest's version and runs.
+            # Its prefix holds `bin/tool` and nothing else.
             rust-tool =
               assert expect "rust-tool version" tool.package.version "0.1.0";
               pkgs.runCommand "rust-tool" { } ''
                 version=$(${tool.package}/bin/tool --version)
                 [ "$version" = "tool 0.1.0" ] || { echo "tool --version printed: $version" >&2; exit 1; }
+                layout=$(cd ${tool.package} && find . | LC_ALL=C sort | tr '\n' ' ')
+                [ "$layout" = ". ./bin ./bin/tool " ] || { echo "tool's prefix holds: $layout" >&2; exit 1; }
                 touch $out
               '';
 
@@ -306,6 +400,25 @@
               assert expect "rust-release-targets declared empty" (refused "empty").success false;
               assert expect "rust-release-targets declared scalar" (refused "scalar").success false;
               assert expect "rust-release-targets declared unknown" (refused "strange").success false;
+              # Declared files: every refusal on every system; on a system
+              # with a target of its own, a full `files` evaluates, and
+              # `{ }` for every target leaves `package` as it is without
+              # `files`. A system with none refuses `files` for `package`.
+              assert expect "rust-release-targets refused files" (builtins.attrNames (
+                pkgs.lib.filterAttrs (_: files: !filesRefused files) refusedFiles
+              )) [ ];
+              assert
+                if system == "aarch64-linux" then
+                  expect "rust-release-targets files without a native target" (filesRefused (everyTarget { })) true
+                else
+                  drvPaths toolWithFiles.release.targets
+                  && expect "rust-release-targets nothing extra" toolNothingExtra.package.drvPath tool.package.drvPath
+                  &&
+                    expect "rust-release-targets nothing extra targets"
+                      (builtins.mapAttrs (_: target: target.drvPath) toolNothingExtra.release.targets)
+                      (builtins.mapAttrs (_: target: target.drvPath) tool.release.targets);
+              # Each target keeps its raw build as `binary`.
+              assert drvPaths (builtins.mapAttrs (_: target: target.binary) tool.release.targets);
               evaluated "rust-release-targets";
 
             # The backend's bundle runs under bun and prints the greeting it
@@ -371,6 +484,21 @@
               evaluated "image";
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
+            # `tool`'s prefix with declared files: the helper executable, the
+            # data directory copied with its link dereferenced, no symlink,
+            # and the binary that runs.
+            rust-tool-files = pkgs.runCommand "rust-tool-files" { } ''
+              cd ${toolWithFiles.package}
+              layout=$(find . | LC_ALL=C sort | tr '\n' ' ')
+              expected=". ./bin ./bin/tool ./libexec ./libexec/tool ./libexec/tool/helper ./share ./share/tool ./share/tool/data.txt ./share/tool/link.txt "
+              [ "$layout" = "$expected" ] || { echo "the prefix holds: $layout" >&2; exit 1; }
+              [ -z "$(find . -type l)" ] || { echo "the prefix holds a symlink" >&2; exit 1; }
+              [ -x libexec/tool/helper ] || { echo "libexec/tool/helper is not executable" >&2; exit 1; }
+              [ "$(cat share/tool/link.txt)" = data ] || { echo "share/tool/link.txt is not data.txt's text" >&2; exit 1; }
+              [ "$(./bin/tool --version)" = "tool 0.1.0" ] || { echo "bin/tool does not run" >&2; exit 1; }
+              touch $out
+            '';
+
             # Builds SurrealDB from the 4.0.1 pins np prescribes
             # (`surrealdb_package` in np's `surface/database/surreal/mod.rs`)
             # and runs it, so a change to the tarball layout or the Linux
