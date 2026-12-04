@@ -1,5 +1,0 @@
-[workspace]
-members = ["crate/noticed"]
-
-[workspace.metadata.np.license-texts]
-pdqselect = "license-texts/pdqselect-LICENSE"

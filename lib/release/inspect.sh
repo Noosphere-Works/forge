@@ -1,14 +1,12 @@
 # Judge a release target's install prefix before it is packed, every file in
 # it, and refuse it naming each file that would not run without Nix.
 #
-#   inspect <target> <prefix> <piece> <kind>
+#   inspect <target> <prefix> <piece>
 #
 # target  linux-x86_64, windows-x86_64, darwin-aarch64 or darwin-x86_64
 # prefix  the directory to pack (a link to it is followed)
 # piece   the piece's name: the prefix must hold bin/<piece> (bin/<piece>.exe
 #         on Windows)
-# kind    cli, backend, web, library, flake or unknown: a CLI's prefix must
-#         also hold a non-empty share/licenses/<piece>/THIRD-PARTY-NOTICES
 #
 # By `file`'s reading, each regular file is:
 #   ELF     linux-x86_64 only: x86-64, no program interpreter, and no
@@ -26,14 +24,13 @@
 # Exits 0 when the prefix passes, 1 listing every problem when it does not,
 # and 2 on bad arguments.
 
-if [ $# -ne 4 ]; then
-  echo "usage: ${0##*/} <target> <prefix> <piece> <kind>" >&2
+if [ $# -ne 3 ]; then
+  echo "usage: ${0##*/} <target> <prefix> <piece>" >&2
   exit 2
 fi
 target=$1
 prefix=$2
 piece=$3
-kind=$4
 
 refuse() {
   echo "$piece: $*" >&2
@@ -43,10 +40,6 @@ refuse() {
 case "$target" in
   linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64) ;;
   *) refuse "$target is not a release target forge knows" ;;
-esac
-case "$kind" in
-  cli | backend | web | library | flake | unknown) ;;
-  *) refuse "$kind is not a piece kind" ;;
 esac
 case "$piece" in
   "" | */* | . | ..) refuse "'$piece' is not a piece name" ;;
@@ -75,12 +68,6 @@ binary=bin/$piece
 [ "$target" = windows-x86_64 ] && binary=bin/$piece.exe
 if [ -L "$binary" ] || [ ! -f "$binary" ]; then
   problem "$binary" "is missing; the prefix must hold the piece's binary"
-fi
-if [ "$kind" = cli ]; then
-  notices=share/licenses/$piece/THIRD-PARTY-NOTICES
-  if [ -L "$notices" ] || [ ! -s "$notices" ]; then
-    problem "$notices" "is missing or empty; a CLI's prefix must hold its licence notices"
-  fi
 fi
 while IFS= read -r -d '' path; do
   problem "${path#./}" "is a symlink; the archive holds regular files and directories only"

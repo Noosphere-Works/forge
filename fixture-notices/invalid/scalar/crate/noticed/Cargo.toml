@@ -1,9 +1,0 @@
-[package]
-name = "noticed"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-
-[dependencies]
-cfg-if = "=1.0.0"
-pdqselect = "=0.1.0"

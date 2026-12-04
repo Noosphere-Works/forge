@@ -2,7 +2,7 @@
 # project's flake pins, so a check that changes moves with forge's input.
 {
   # `inspect { pkgs }`: the program that judges a release target's install
-  # prefix before it is packed (`inspect <target> <prefix> <piece> <kind>`):
+  # prefix before it is packed (`inspect <target> <prefix> <piece>`):
   # every file in it, by `file`'s reading, against the rules for its target
   # (`release/inspect.sh`). `codesign` comes from `PATH`, the runner's
   # `/usr/bin/codesign`; `otool` and `lipo` come with it on Darwin only, so a
