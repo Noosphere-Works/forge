@@ -320,6 +320,159 @@
             workspace = desktopWorkspace;
             crate = "app";
           };
+
+          # `rust.desktop` on the desktop app. It needs no window toolkit, so
+          # the bundle and the prefix are tested around an executable that
+          # builds in seconds, where a toolkit build takes minutes. Its title,
+          # `Forge Café Demo`, is 15 characters in 16 bytes, with a space.
+          desktopOn =
+            {
+              system,
+              crate ? "app",
+              files ? { },
+              at ? desktopRoot,
+            }:
+            rust.desktop {
+              workspace = workspaceOn system at;
+              inherit crate files;
+            };
+          # On this host: the app with a helper tool (the sibling CLI's
+          # portable macOS build) and a resource directory in its bundle, and
+          # a helper and a data directory in its Linux prefix.
+          desktopCli = rust.cli {
+            workspace = desktopWorkspace;
+            crate = "cli";
+          };
+          desktopFiles = {
+            darwin-aarch64 =
+              pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+                "Helpers/cli" = "${desktopCli.release.targets.darwin-aarch64}/bin/cli";
+              }
+              // {
+                "Resources/data" = data;
+              };
+            linux-x86_64 = {
+              "libexec/app/helper" = "${helper}/bin/helper";
+              "share/app" = data;
+            };
+          };
+          desktopApp = rust.desktop {
+            workspace = desktopWorkspace;
+            crate = "app";
+            files = desktopFiles;
+          };
+          # The Linux prefix as a release target: architecture-free files,
+          # assembled here with this host's tools so that a Mac builds it too.
+          desktopSkeleton =
+            (rust.desktop {
+              workspace = rust.workspace {
+                inherit pkgs;
+                system = "x86_64-linux";
+                root = desktopRoot;
+              };
+              crate = "app";
+              files = desktopFiles;
+            }).release.targets.linux-x86_64;
+          # The bundle with `files`, built to fail where code lies outside
+          # Apple's places.
+          misplacedBundle =
+            entries:
+            pkgs.testers.testBuildFailure
+              (rust.desktop {
+                workspace = desktopWorkspace;
+                crate = "app";
+                files.darwin-aarch64 = entries;
+              }).release.targets.darwin-aarch64;
+          # What the bundle's Info.plist holds, key by key.
+          plistKeys = {
+            CFBundleExecutable = "app";
+            CFBundleIdentifier = "org.example.forge-app";
+            CFBundleName = "Forge Café Demo";
+            CFBundleDisplayName = "Forge Café Demo";
+            CFBundleShortVersionString = "0.1.0";
+            CFBundleVersion = "0.1.0";
+            CFBundlePackageType = "APPL";
+            CFBundleIconFile = "AppIcon";
+            CFBundleInfoDictionaryVersion = "6.0";
+            LSMinimumSystemVersion = pkgs.stdenv.hostPlatform.darwinMinVersion;
+          };
+          # `fixture/invalid/crate/<crate>`, as a desktop app on `system`.
+          invalidDesktop =
+            system: crate:
+            rust.desktop {
+              workspace = workspaceOn system root // {
+                root = root + "/invalid";
+              };
+              inherit crate;
+            };
+          # Whether `piece`'s `package` or its target names stop evaluation:
+          # the manifest's and `files`' checks, which both run first. Neither
+          # reaches the build, so a missing icon cannot stand in for a refusal.
+          refusedOn =
+            piece:
+            !(builtins.tryEval (builtins.seq piece.package.name (builtins.attrNames piece.release.targets)))
+            .success;
+          # `files` that `rust.desktop` refuses on each system.
+          refusedDesktopFiles = {
+            aarch64-darwin = {
+              missing = {
+                linux-x86_64 = { };
+              };
+              unknown-target = {
+                darwin-aarch64 = { };
+                windows-x86_64 = { };
+              };
+              scalar = "Helpers/cli";
+              on-executable = {
+                darwin-aarch64."MacOS/helper" = helper;
+              };
+              on-plist = {
+                darwin-aarch64."Info.plist" = helper;
+              };
+              on-icon = {
+                darwin-aarch64."Resources/AppIcon.icns" = helper;
+              };
+              on-seal = {
+                darwin-aarch64."_CodeSignature/x" = helper;
+              };
+              above-icon = {
+                darwin-aarch64."Resources" = data;
+              };
+              helper-folder = {
+                darwin-aarch64."Helpers/app/helper" = helper;
+              };
+              outside-places = {
+                darwin-aarch64."libexec/app/helper" = helper;
+              };
+              bare-frameworks = {
+                darwin-aarch64."Frameworks" = data;
+              };
+              bad-path = {
+                darwin-aarch64."Resources/../MacOS/x" = helper;
+              };
+            };
+            x86_64-linux = {
+              missing = {
+                darwin-aarch64 = { };
+              };
+              unknown-target = {
+                linux-x86_64 = { };
+                windows-x86_64 = { };
+              };
+              on-binary = {
+                linux-x86_64."bin/app" = helper;
+              };
+              on-entry = {
+                linux-x86_64."share/applications/app.desktop" = helper;
+              };
+              on-icon = {
+                linux-x86_64."share/icons/hicolor/512x512/apps/app.png" = helper;
+              };
+              above-icon = {
+                linux-x86_64."share/icons" = data;
+              };
+            };
+          };
           # The release targets of `tool` on each build system.
           targets =
             {
@@ -668,6 +821,268 @@
                   touch $out
                 '';
 
+            # Eval-only, for each system a desktop app builds on, from any
+            # host. The app's own target alone; its build on dependencies of
+            # its own with the window's inputs (on macOS joined with
+            # `portableDarwin`'s, not replaced by them); on Linux the release
+            # skeleton's `native` values and a run path to what the window
+            # opens. Every refused manifest, `files` entry and recipe stops
+            # evaluation, and a system the kind does not build on, or a piece
+            # that does not target this one, has an empty `package`.
+            rust-desktop =
+              let
+                emptyPackage = piece: piece.package.buildCommand or null == "mkdir -p $out";
+                refusedManifests = [
+                  "desktop-scalar"
+                  "desktop-untitled"
+                  "desktop-long-title"
+                  "desktop-slash-title"
+                  "desktop-control-title"
+                  "desktop-identifier"
+                  "desktop-generate"
+                  "desktop-cli-target"
+                ];
+              in
+              assert builtins.all (
+                system:
+                let
+                  on = workspaceOn system desktopRoot;
+                  app = desktopOn { inherit system; };
+                  native =
+                    {
+                      aarch64-darwin = "darwin-aarch64";
+                      x86_64-linux = "linux-x86_64";
+                    }
+                    .${system};
+                  binary = app.package.binary;
+                  # A window input `portableDarwin` would drop if merged over.
+                  marker = pkgs.writeText "window-input" "";
+                  marked =
+                    (rust.desktop {
+                      workspace = on // {
+                        window = on.window // {
+                          devInputs = on.window.devInputs // {
+                            nativeBuildInputs = [ marker ];
+                          };
+                        };
+                      };
+                      crate = "app";
+                    }).package.binary;
+                  windowInputs = drvPathsOf (
+                    on.window.devInputs.nativeBuildInputs ++ on.window.devInputs.buildInputs
+                  );
+                in
+                expect "rust-desktop ${system} targets" (builtins.attrNames app.release.targets) [ native ]
+                &&
+                  expect "rust-desktop ${system} build"
+                    {
+                      package = pkgs.lib.hasInfix "--locked --package app" binary.buildPhase;
+                      artefacts = pkgs.lib.hasInfix "--locked --package app" binary.cargoArtifacts.buildPhase;
+                      shared = binary.cargoArtifacts.drvPath == on.cargoArtifacts.drvPath;
+                      window = builtins.all (input: builtins.elem input (inputsOf binary)) windowInputs;
+                      artefactsWindow = builtins.all (
+                        input: builtins.elem input (inputsOf binary.cargoArtifacts)
+                      ) windowInputs;
+                    }
+                    {
+                      package = true;
+                      artefacts = true;
+                      shared = false;
+                      window = true;
+                      artefactsWindow = true;
+                    }
+                && (
+                  if system == "aarch64-darwin" then
+                    expect "rust-desktop aarch64-darwin bundle"
+                      {
+                        target = app.release.targets.darwin-aarch64.bundle;
+                        package = app.package.bundle;
+                        binary = app.release.targets.darwin-aarch64.binary.drvPath == binary.drvPath;
+                        joined = map (input: builtins.elem input (inputsOf marked)) (drvPathsOf [
+                          marker
+                          (nixpkgs.legacyPackages.aarch64-darwin.darwin.autoSignDarwinBinariesHook)
+                        ]);
+                      }
+                      {
+                        target = "Forge Café Demo.app";
+                        package = "Forge Café Demo.app";
+                        binary = true;
+                        joined = [
+                          true
+                          true
+                        ];
+                      }
+                  else
+                    expect "rust-desktop x86_64-linux prefix"
+                      {
+                        native = builtins.removeAttrs app.release.targets.linux-x86_64.native [
+                          "toolchain"
+                          "vendor"
+                        ];
+                        toolchain = app.release.targets.linux-x86_64.native.toolchain.drvPath == on.buildToolchain.drvPath;
+                        vendor = builtins.isString app.release.targets.linux-x86_64.native.vendor.drvPath;
+                        runPath = pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "patchelf --add-rpath ${pkgs.lib.escapeShellArg on.window.runEnvironment.LD_LIBRARY_PATH} \"$out/bin/app\"") binary.postFixup;
+                        packageBinary = app.package.binary.drvPath == binary.drvPath;
+                      }
+                      {
+                        native = {
+                          crate = "app";
+                          triple = "x86_64-unknown-linux-gnu";
+                          rustflags = "-C linker-features=-lld";
+                          glibc = "2.35";
+                          packages = [
+                            "libxkbcommon-dev"
+                            "libxkbcommon-x11-dev"
+                            "libxcb1-dev"
+                            "libfontconfig-dev"
+                          ];
+                          runtime = [
+                            "libxkbcommon0"
+                            "libxkbcommon-x11-0"
+                            "libxcb1"
+                            "libvulkan1"
+                            "libwayland-client0"
+                            "libx11-xcb1"
+                            "libegl1"
+                          ];
+                          needed = [
+                            "libxcb.so.1"
+                            "libxkbcommon.so.0"
+                            "libxkbcommon-x11.so.0"
+                            "libgcc_s.so.1"
+                            "libm.so.6"
+                            "libc.so.6"
+                            "ld-linux-x86-64.so.2"
+                          ];
+                        };
+                        toolchain = true;
+                        vendor = true;
+                        runPath = true;
+                        packageBinary = true;
+                      }
+                )
+                # `{ }` for this system's target leaves `package` as it is.
+                &&
+                  expect "rust-desktop ${system} nothing extra"
+                    (desktopOn {
+                      inherit system;
+                      files.${native} = { };
+                    }).package.drvPath
+                    app.package.drvPath
+                # Every refused manifest, on `package` and on the targets.
+                && expect "rust-desktop ${system} refused manifests" (builtins.filter (
+                  crate: !refusedOn (invalidDesktop system crate)
+                ) refusedManifests) [ ]
+                # Without `identifier`, a Mac refuses to build the bundle; Linux
+                # builds without one.
+                &&
+                  expect "rust-desktop ${system} identifier"
+                    {
+                      anonymous = refusedOn (invalidDesktop system "desktop-anonymous");
+                      darwinOnly = refusedOn (invalidDesktop system "desktop-darwin");
+                    }
+                    (
+                      if system == "aarch64-darwin" then
+                        {
+                          anonymous = true;
+                          darwinOnly = true;
+                        }
+                      else
+                        {
+                          anonymous = false;
+                          darwinOnly = false;
+                        }
+                    )
+                # Refused `files`, each alone; a valid set evaluates.
+                && expect "rust-desktop ${system} refused files" (builtins.attrNames (
+                  pkgs.lib.filterAttrs (
+                    _: files:
+                    !refusedOn (desktopOn {
+                      inherit system files;
+                    })
+                  ) refusedDesktopFiles.${system}
+                )) [ ]
+                && drvPaths (
+                  let
+                    piece = desktopOn {
+                      inherit system;
+                      files.${native} = {
+                        ${if system == "aarch64-darwin" then "Helpers/helper" else "libexec/app/helper"} = helper;
+                        ${if system == "aarch64-darwin" then "Frameworks/Data.framework" else "share/app"} = data;
+                      };
+                    };
+                  in
+                  {
+                    inherit (piece) package;
+                  }
+                  // piece.release.targets
+                )
+              ) windowSystems;
+              # A piece that targets only macOS has nothing to build on Linux.
+              assert expect "rust-desktop off-target piece"
+                (
+                  let
+                    piece = invalidDesktop "x86_64-linux" "desktop-darwin";
+                  in
+                  {
+                    targets = builtins.attrNames piece.release.targets;
+                    package = emptyPackage piece;
+                  }
+                )
+                {
+                  targets = [ ];
+                  package = true;
+                };
+              # A system the kind does not build on: no target, an empty package.
+              assert expect "rust-desktop aarch64-linux"
+                (
+                  let
+                    piece = desktopOn { system = "aarch64-linux"; };
+                  in
+                  {
+                    targets = builtins.attrNames piece.release.targets;
+                    package = emptyPackage piece;
+                  }
+                )
+                {
+                  targets = [ ];
+                  package = true;
+                };
+              # Each recipe refuses the other kind: `rust.desktop` an unmarked
+              # crate, `rust.backend` and `rust.library` the app.
+              assert expect "rust-desktop recipes refused"
+                {
+                  desktop = refusedOn (desktopOn {
+                    system = "x86_64-linux";
+                    crate = "cli";
+                  });
+                  backend =
+                    (builtins.tryEval
+                      (rust.backend {
+                        workspace = desktopWorkspace;
+                        crate = "app";
+                      }).package.drvPath
+                    ).success;
+                  library =
+                    (builtins.tryEval
+                      (rust.library {
+                        workspace = desktopWorkspace;
+                        crate = "app";
+                      }).package.drvPath
+                    ).success;
+                }
+                {
+                  desktop = true;
+                  backend = false;
+                  library = false;
+                };
+              assert builtins.isString
+                (rust.backend {
+                  workspace = desktopWorkspace;
+                  crate = "cli";
+                }).package.drvPath;
+              evaluated "rust-desktop";
+
             # The backend's bundle runs under bun and prints the greeting it
             # imports from the `shared` workspace member.
             typescript-api =
@@ -737,6 +1152,28 @@
               touch $out
             '';
 
+            # The desktop app's Linux release target, the prefix around the
+            # binary the release job builds: the launcher entry named for the
+            # crate, the icon at 512x512, the declared files, no `bin/` and
+            # no symlink.
+            rust-desktop-skeleton =
+              pkgs.runCommand "rust-desktop-skeleton" { nativeBuildInputs = [ pkgs.file ]; }
+                ''
+                  cd ${desktopSkeleton}
+                  layout=$(find . | LC_ALL=C sort | tr '\n' ' ')
+                  expected=". ./libexec ./libexec/app ./libexec/app/helper ./share ./share/app ./share/app/data.txt ./share/app/link.txt ./share/applications ./share/applications/app.desktop ./share/icons ./share/icons/hicolor ./share/icons/hicolor/512x512 ./share/icons/hicolor/512x512/apps ./share/icons/hicolor/512x512/apps/app.png "
+                  [ "$layout" = "$expected" ] || { echo "the prefix holds: $layout" >&2; exit 1; }
+                  [ -z "$(find . -type l)" ] || { echo "the prefix holds a symlink" >&2; exit 1; }
+                  [ -x libexec/app/helper ] || { echo "libexec/app/helper is not executable" >&2; exit 1; }
+                  printf '%s\n' '[Desktop Entry]' Type=Application 'Name=Forge Café Demo' Exec=app Icon=app StartupWMClass=app Terminal=false > "$TMPDIR/expected.desktop"
+                  cmp share/applications/app.desktop "$TMPDIR/expected.desktop" || { cat share/applications/app.desktop >&2; exit 1; }
+                  case $(file -b share/icons/hicolor/512x512/apps/app.png) in
+                    "PNG image data, 512 x 512, 8-bit/color RGBA"*) ;;
+                    *) echo "the icon is: $(file -b share/icons/hicolor/512x512/apps/app.png)" >&2; exit 1 ;;
+                  esac
+                  touch $out
+                '';
+
             # Builds SurrealDB from the 4.0.1 pins np prescribes
             # (`surrealdb_package` in np's `surface/database/surreal/mod.rs`)
             # and runs it, so a change to the tarball layout or the Linux
@@ -794,6 +1231,130 @@
                 [ "$version" = "3.2.0" ] || { echo "supabase --version printed: $version" >&2; exit 1; }
                 touch $out
               '';
+          }
+          // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+            # The app's bundle, from the release target and in `package`.
+            # `Info.plist` holds every key with its value; `MacOS/` holds the
+            # app alone; the declared helper tool sits flat in `Helpers/` and
+            # runs; the icon is an icns; nothing is a symlink; every Mach-O
+            # file is arm64 and links only macOS's own libraries. `package`
+            # holds the same bundle under `Applications/`, with `bin/app`
+            # starting its executable.
+            rust-desktop-bundle =
+              let
+                bundle = desktopApp.release.targets.darwin-aarch64;
+                app = "${bundle}/Forge Café Demo.app";
+              in
+              assert expect "rust-desktop-bundle name" bundle.bundle "Forge Café Demo.app";
+              pkgs.runCommand "rust-desktop-bundle"
+                {
+                  nativeBuildInputs = [
+                    pkgs.file
+                    pkgs.libxml2
+                  ];
+                }
+                (
+                  ''
+                    cd ${bundle}
+                    layout=$(find . | LC_ALL=C sort | tr '\n' '|')
+                    expected=".|./Forge Café Demo.app|./Forge Café Demo.app/Contents|./Forge Café Demo.app/Contents/Helpers|./Forge Café Demo.app/Contents/Helpers/cli|./Forge Café Demo.app/Contents/Info.plist|./Forge Café Demo.app/Contents/MacOS|./Forge Café Demo.app/Contents/MacOS/app|./Forge Café Demo.app/Contents/Resources|./Forge Café Demo.app/Contents/Resources/AppIcon.icns|./Forge Café Demo.app/Contents/Resources/data|./Forge Café Demo.app/Contents/Resources/data/data.txt|./Forge Café Demo.app/Contents/Resources/data/link.txt|"
+                    [ "$layout" = "$expected" ] || { echo "the bundle holds: $layout" >&2; exit 1; }
+                    [ -z "$(find . -type l)" ] || { echo "the bundle holds a symlink" >&2; exit 1; }
+
+                    plist="${app}/Contents/Info.plist"
+                    [ "$(xmllint --xpath 'count(/plist/dict/key)' "$plist")" = 11 ] \
+                      || { echo "Info.plist holds other keys:" >&2; cat "$plist" >&2; exit 1; }
+                    value() {
+                      xmllint --xpath "string(/plist/dict/key[.='$1']/following-sibling::*[1])" "$plist"
+                    }
+                  ''
+                  + pkgs.lib.concatStrings (
+                    pkgs.lib.mapAttrsToList (key: expected: ''
+                      [ "$(value ${key})" = ${pkgs.lib.escapeShellArg expected} ] \
+                        || { echo "Info.plist ${key} is $(value ${key})" >&2; exit 1; }
+                    '') plistKeys
+                  )
+                  + ''
+                    [ "$(xmllint --xpath "name(/plist/dict/key[.='NSHighResolutionCapable']/following-sibling::*[1])" "$plist")" = true ] \
+                      || { echo "Info.plist NSHighResolutionCapable is not true" >&2; exit 1; }
+
+                    case $(file -b "${app}/Contents/Resources/AppIcon.icns") in
+                      "Mac OS X icon"*) ;;
+                      *) echo "AppIcon.icns is: $(file -b "${app}/Contents/Resources/AppIcon.icns")" >&2; exit 1 ;;
+                    esac
+
+                    code=0
+                    while IFS= read -r path; do
+                      case $(file -b "$path") in
+                        "Mach-O 64-bit arm64 executable"*) code=$((code + 1)) ;;
+                        *Mach-O*) echo "$path is not an arm64 executable: $(file -b "$path")" >&2; exit 1 ;;
+                        *) continue ;;
+                      esac
+                      if otool -L "$path" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+                        echo "$path links a library outside macOS:" >&2
+                        otool -L "$path" >&2
+                        exit 1
+                      fi
+                    done < <(find . -type f)
+                    [ "$code" = 2 ] || { echo "the bundle holds $code Mach-O executables, not 2" >&2; exit 1; }
+
+                    [ "$("${app}/Contents/MacOS/app")" = "hello from app" ] || { echo "MacOS/app does not run" >&2; exit 1; }
+                    [ "$("${app}/Contents/Helpers/cli")" = "hello from cli" ] || { echo "Helpers/cli does not run" >&2; exit 1; }
+
+                    cd ${desktopApp.package}
+                    layout=$(find . -maxdepth 2 | LC_ALL=C sort | tr '\n' '|')
+                    [ "$layout" = ".|./Applications|./Applications/Forge Café Demo.app|./bin|./bin/app|" ] \
+                      || { echo "the package holds: $layout" >&2; exit 1; }
+                    diff -r "${app}" "Applications/Forge Café Demo.app"
+                    [ "$(readlink bin/app)" = "../Applications/Forge Café Demo.app/Contents/MacOS/app" ] \
+                      || { echo "bin/app links to $(readlink bin/app)" >&2; exit 1; }
+                    [ "$(./bin/app)" = "hello from app" ] || { echo "bin/app does not run" >&2; exit 1; }
+                    touch $out
+                  ''
+                );
+
+            # The bundle step judges each file by its type, since codesign
+            # does not police placement: Mach-O code in `Resources/`, a file
+            # in `Helpers/` that is not Mach-O, and a folder in `Helpers/` each
+            # fail the build, naming the path.
+            rust-desktop-misplaced =
+              pkgs.runCommand "rust-desktop-misplaced"
+                {
+                  resources = misplacedBundle {
+                    "Resources/cli" = "${desktopCli.release.targets.darwin-aarch64}/bin/cli";
+                  };
+                  script = misplacedBundle { "Helpers/helper" = "${helper}/bin/helper"; };
+                  folder = misplacedBundle { "Helpers/tools" = "${desktopCli.release.targets.darwin-aarch64}/bin"; };
+                }
+                ''
+                  grep -qxF '  Resources/cli: Mach-O code goes in Helpers/ (helper tools, flat) or under Frameworks/' $resources/testBuildFailure.log \
+                    || { cat $resources/testBuildFailure.log >&2; exit 1; }
+                  grep -qxF '  Helpers/helper: Helpers/ holds helper tools, Mach-O code, and this is not' $script/testBuildFailure.log \
+                    || { cat $script/testBuildFailure.log >&2; exit 1; }
+                  grep -qxF '  Helpers/tools: Helpers/ is flat, holding helper tools alone' $folder/testBuildFailure.log \
+                    || { cat $folder/testBuildFailure.log >&2; exit 1; }
+                  touch $out
+                '';
+          }
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            # The app's Linux `package`, built in Nix: the prefix with the
+            # binary, which runs, has a run path to the libraries the window
+            # opens by name, and comes with the launcher entry and the icon.
+            rust-desktop-linux =
+              pkgs.runCommand "rust-desktop-linux" { nativeBuildInputs = [ pkgs.patchelf ]; }
+                ''
+                  cd ${desktopApp.package}
+                  [ "$(./bin/app)" = "hello from app" ] || { echo "bin/app does not run" >&2; exit 1; }
+                  runpath=$(patchelf --print-rpath bin/app)
+                  case ":$runpath:" in
+                    *:${desktopWorkspace.window.runEnvironment.LD_LIBRARY_PATH}:*) ;;
+                    *) echo "bin/app's run path is $runpath" >&2; exit 1 ;;
+                  esac
+                  [ -f share/applications/app.desktop ] || { echo "no launcher entry" >&2; exit 1; }
+                  [ -f share/icons/hicolor/512x512/apps/app.png ] || { echo "no icon" >&2; exit 1; }
+                  [ -x libexec/app/helper ] || { echo "libexec/app/helper is not executable" >&2; exit 1; }
+                  touch $out
+                '';
           };
 
           formatter = pkgs.nixfmt;

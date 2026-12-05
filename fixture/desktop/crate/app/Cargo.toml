@@ -7,4 +7,5 @@ edition = "2024"
 library = { path = "../library" }
 
 [package.metadata.np.desktop]
-title = "App"
+title = "Forge Café Demo"
+identifier = "org.example.forge-app"

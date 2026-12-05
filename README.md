@@ -151,9 +151,39 @@ Each piece builds `--locked --package <crate>` from the whole workspace with `ca
   | `complete-elvish` | `share/elvish/lib/<crate>.elv` |
 
   Without the key, nothing is generated. An empty list, an unknown or repeated kind, or a value that is not a list of strings stops evaluation. A kind whose run exits non-zero or prints nothing fails the build, naming every such kind. An argument the CLI gates with `#[cfg(target_os = …)]` shows in every target's files as the build system sees it.
-- `lib.rust.portableDarwin { pkgs, binaries }` returns `{ nativeBuildInputs, postFixup }` to merge into a Darwin derivation's arguments (replacing its own of those two): each of `binaries`, paths relative to `$out` such as `[ "bin/helper" ]`, has the store's libiconv relinked to `/usr/lib/libiconv.2.dylib`, the build fails if one still links a `/nix/store` library, and `autoSignDarwinBinariesHook` re-signs it. `rust.cli` builds its Darwin targets with it.
-- `lib.rust.backend { workspace, crate }` returns `{ package }`.
-- `lib.rust.library { workspace, crate }` returns `{ package }`, which installs nothing.
+- `lib.rust.desktop { workspace, crate, targets ? null, files ? { } }` returns `{ package, release.targets }` for a desktop app: a crate whose manifest has `[package.metadata.np.desktop]`. A crate without that key stops evaluation naming it, as `rust.backend` and `rust.library` stop on a crate with it.
+  - The manifest:
+
+    ```toml
+    [package.metadata.np.desktop]
+    title = "Demo"                 # the app's name: 1 to 15 characters, none of / \ : * ? " < > |, no control character
+    identifier = "org.example.demo"  # the macOS bundle identifier: letters, digits and - in two or more parts joined by .
+    ```
+
+    The key must be a table. `title` is required everywhere; `identifier` is checked when present, and required on `aarch64-darwin` when the piece targets `darwin-aarch64`, since the bundle needs it; a Linux build needs none. `[package.metadata.np] generate` stops evaluation. `icon.png` beside the `Cargo.toml` is the app's icon, read from `root`, so a new icon rebuilds only what holds it.
+  - The build is `--locked --package <crate>` on dependencies of its own (`cargoArtifacts` leaves desktop apps out), with `window.devInputs`' inputs. On `aarch64-darwin` it is made portable as `lib.rust.portableDarwin` below, its `nativeBuildInputs` joined with the window's. On `x86_64-linux` it is linked in Nix, with `window.runEnvironment`'s `LD_LIBRARY_PATH` added to its run path for the libraries the window opens by name.
+  - `targets` and `[package.metadata.np] targets` select among `darwin-aarch64` and `linux-x86_64`, as for a CLI; any other name stops evaluation. Each is built on its own system alone, so `release.targets` holds this system's one target when the piece releases it, and nothing on another system.
+  - `release.targets.darwin-aarch64` is `$out/<title>.app`, with `passthru.bundle = "<title>.app"` and the build as `passthru.binary`:
+
+    ```
+    <title>.app/Contents/Info.plist              CFBundleExecutable, CFBundleIdentifier, CFBundleName, CFBundleDisplayName,
+                                                 CFBundleShortVersionString and CFBundleVersion (the crate's version),
+                                                 CFBundlePackageType APPL, CFBundleIconFile AppIcon, CFBundleInfoDictionaryVersion 6.0,
+                                                 LSMinimumSystemVersion (nixpkgs' darwinMinVersion), NSHighResolutionCapable
+    <title>.app/Contents/MacOS/<crate>           the app, the only file there
+    <title>.app/Contents/Resources/AppIcon.icns  from icon.png
+    <title>.app/Contents/Helpers/<tool>          declared helper tools, flat
+    <title>.app/Contents/Frameworks/…            declared libraries and frameworks
+    <title>.app/Contents/Resources/…             declared resources
+    ```
+
+    It is not sealed: a release seals it ad hoc with the runner's `codesign`. codesign does not police where code lies, so the bundle step reads every file's type and fails, naming each path, on Mach-O code anywhere but `MacOS/<crate>`, `Helpers/` and `Frameworks/`, on a file in `Helpers/` that is not Mach-O, and on a folder in `Helpers/`. The bundle holds no symlinks.
+  - `release.targets.linux-x86_64` is the install prefix without its binary: `share/applications/<crate>.desktop` (`Name=<title>`, `Exec`, `Icon` and `StartupWMClass` the crate's name, which is the window's `app_id`), `share/icons/hicolor/512x512/apps/<crate>.png`, and the declared files. The release binary is built outside Nix, with the flake's toolchain and the runner's C toolchain and libraries, so the runner's glibc sets the floor; the job reads `passthru.native`: `crate`, `triple`, `toolchain` (the build toolchain, without `rust-src`), `vendor` (the vendored crates), `rustflags` (`-C linker-features=-lld`: the runner's linker, not the toolchain's wrapped `ld.lld`), `glibc` (`2.35`), `packages` and `runtime` (the apt packages the build and a run need) and `needed` (the shared libraries the binary may name). It places the binary at `bin/<crate>`.
+  - `package` is the app on this system when the piece targets this system: on `aarch64-darwin`, `Applications/<title>.app` (the release target's bundle) with `bin/<crate>` linking to its executable; on `x86_64-linux`, the prefix with the Nix build at `bin/<crate>`. Otherwise, on any system, it is an empty output.
+  - `files` is keyed and checked as for a CLI, over the two targets. A `darwin-aarch64` path is relative to the bundle's `Contents/` and must be `Helpers/<name>` or lie under `Frameworks/` or `Resources/`; forge owns `Info.plist`, `MacOS`, `Resources/AppIcon.icns` and `_CodeSignature`. On `linux-x86_64`, forge owns `bin/<crate>`, the entry and the icon.
+- `lib.rust.portableDarwin { pkgs, binaries }` returns `{ nativeBuildInputs, postFixup }` to merge into a Darwin derivation's arguments (replacing its own of those two): each of `binaries`, paths relative to `$out` such as `[ "bin/helper" ]`, has the store's libiconv relinked to `/usr/lib/libiconv.2.dylib`, the build fails if one still links a `/nix/store` library, and `autoSignDarwinBinariesHook` re-signs it. `rust.cli` builds its Darwin targets with it, and `rust.desktop` its app.
+- `lib.rust.backend { workspace, crate }` returns `{ package }`. A desktop app stops evaluation.
+- `lib.rust.library { workspace, crate }` returns `{ package }`, which installs nothing. A desktop app stops evaluation.
 
 ## TypeScript
 
