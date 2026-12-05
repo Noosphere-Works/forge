@@ -147,33 +147,6 @@ in
       );
     };
 
-  # The workspace's lint and format checks: oxlint with type checking, and
-  # oxfmt. They run `bun install --frozen-lockfile`, so they need the network.
-  checks =
-    { pkgs, root }:
-    let
-      check =
-        name: commands:
-        pkgs.runCommand name { nativeBuildInputs = with pkgs; [ bun ]; } ''
-          cp -R ${root} source
-          chmod -R u+w source
-          cd source
-          bun install --frozen-lockfile
-          export PATH="$PWD/node_modules/.bin:$PATH"
-          ${commands}
-          touch $out
-        '';
-    in
-    {
-      typescript-build = check "typescript-build" ''
-        bun oxlint --format agent --type-aware --type-check
-      '';
-      typescript-check = check "typescript-check" ''
-        bun oxlint --format agent --type-aware --type-check
-        bun oxfmt --check
-      '';
-    };
-
   # The URL of each backend a web calls from another origin, under its key
   # (`VITE_<WEB>_<BACKEND>_URL`): the Fly app its committed `deploy/fly.toml`
   # names, read at evaluation time, as `https://<app>.fly.dev`. A backend

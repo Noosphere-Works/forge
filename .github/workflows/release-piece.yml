@@ -1,7 +1,7 @@
 # One piece's release, called by `release.yml` in this repository.
 #
-# `build` builds the piece's package, its gate (a Rust piece's tests run inside it). The
-# `binary` job runs once per release target `plan` found in the flake's
+# `build` builds the piece's package: the release's build gate. The `binary` job runs once
+# per release target `plan` found in the flake's
 # `legacyPackages.<system>.npRelease.<piece>.targets`, each on its system's runner and in
 # parallel with the others, and builds that target's install prefix, inspects every file in
 # it with the `lib.release.inspect` of the forge the project's flake locks, and packs it.

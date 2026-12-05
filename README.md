@@ -25,12 +25,7 @@ forge holds np's project recipes for Nix: how a project np emits builds its Rust
       ];
 
       perSystem =
-        {
-          pkgs,
-          self',
-          system,
-          ...
-        }:
+        { pkgs, system, ... }:
         let
           inherit (forge.lib) rust typescript;
 
@@ -82,13 +77,6 @@ forge holds np's project recipes for Nix: how a project np emits builds its Rust
           };
           legacyPackages.npRelease.cli = cli.release;
 
-          checks = rust.checks {
-            inherit workspace;
-            # The tests run with the dev shell's inputs, such as git and jj.
-            devShell = self'.devShells.default;
-            defaultPackage = self'.packages.default;
-          };
-
           # The dev shell is the project's own; forge gives it the toolchains.
           devShells.default = pkgs.mkShell {
             packages = [
@@ -112,10 +100,10 @@ Every recipe builds with the `pkgs` you pass, for the `system` you pass. forge b
 `lib.rust.workspace { pkgs, system, root, crateDir ? "crate" }` is the Cargo workspace at `root`:
 
 - `toolchain`: fenix's stable `cargo`, `clippy`, `rust-analyzer`, `rust-src` and `rustc`, with nightly `rustfmt`. Put it in the dev shell.
-- `craneLib`: crane with `toolchain`.
+- `craneLib`: crane with fenix's stable `cargo`, `rustc` and `rust-std`, what a build needs.
 - `src`: `root` cleaned, keeping crane's Cargo sources and everything under `<crateDir>/<crate>/src/` and `<crateDir>/<crate>/tests/` (the templates and fixtures a crate embeds or reads).
-- `commonArgs`: `{ src; strictDeps = true; doCheck = false; }`. Packages build without running the tests; the `test` check runs them.
-- `cargoArtifacts`: the workspace's dependencies, built with `doCheck = true` so the checks reuse them.
+- `commonArgs`: `{ src; strictDeps = true; doCheck = false; }`. Packages build without running the tests; `np check` runs them.
+- `cargoArtifacts`: the workspace's dependencies, built once for every piece.
 - `defaultPackage`: the whole workspace, `craneLib.buildPackage`.
 - `windows`, `musl` and `appleX86`: `{ pkgs, toolchain, craneLib, commonArgs }` for `x86_64-pc-windows-gnu` (mingw, msvcrt), static `x86_64-unknown-linux-musl`, and `x86_64-apple-darwin` (same `pkgs` as the host, with that rust-std). The Windows and musl `pkgs` import the nixpkgs your `pkgs` comes from.
 - `pkgs`, `system`, `root`, `crateDir`, `fenixPkgs`: what the pieces below read.
@@ -162,8 +150,6 @@ Each piece builds `--locked --package <crate>` from the whole workspace with `ca
 - `lib.rust.backend { workspace, crate }` returns `{ package }`.
 - `lib.rust.library { workspace, crate }` returns `{ package }`, which installs nothing.
 
-`lib.rust.checks { workspace, devShell, defaultPackage ? workspace.defaultPackage }` returns `{ build, clippy, fmt, test }`: `build` is `defaultPackage`, `clippy` runs `--all-targets --all-features -- --deny warnings`, `fmt` runs `cargo fmt --check`, and `test` runs the tests with `devShell.nativeBuildInputs`.
-
 ## TypeScript
 
 `lib.typescript.workspace { pkgs, root, exclude ? [ ".types" ], packageDir ? "package" }` is [bunix](https://github.com/noosphere-works/bunix)'s `lib.workspace { pkgs, root, exclude }` (`nodeModules`, `members`, `src`, `mkDerivation`, `bunArgs`, `copyNodeModules`) plus:
@@ -177,7 +163,6 @@ Each piece builds in its own copy of the workspace with the `node_modules` tree 
 - `lib.typescript.backend { workspace, package }` returns `{ package }`: `bun build <dir>/src/index.ts --target=bun`, the bundle in `$out`.
 - `lib.typescript.library { workspace, package, root ? workspace.root, crateDir ? "crate" }` returns `{ name, package }`: a `tsc --build` type check that installs nothing. `name` is `typescript-<package>` where `<root>/<crateDir>/<package>/Cargo.toml` exists, so the Rust crate keeps the plain name, and `<package>` otherwise.
 - `lib.typescript.backendUrls { pkgs, backends }`, with `backends` a list of `{ key; config; }`, returns `{ <key> = "https://<app>.fly.dev"; }` for each backend whose `config` (its committed `deploy/fly.toml`) names an `app`. A backend without one is left out.
-- `lib.typescript.checks { pkgs, root }` returns `{ typescript-build, typescript-check }`: oxlint with type checking, and oxfmt. They run `bun install --frozen-lockfile`, so they need the network.
 
 ## Tools
 
@@ -254,7 +239,7 @@ To change a recipe, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Caches and runners
 
-The Rust toolchain comes prebuilt from [nix-community.cachix.org](https://nix-community.cachix.org): fenix keeps its own nixpkgs, so its paths are the ones that cache serves, and the release and image jobs trust it. Release builds use only `cargo`, `clippy`, `rustc` and `rust-std`; the dev shell's toolchain adds rust-analyzer, rust-src and nightly rustfmt.
+The Rust toolchain comes prebuilt from [nix-community.cachix.org](https://nix-community.cachix.org): fenix keeps its own nixpkgs, so its paths are the ones that cache serves, and the release and image jobs trust it. Release builds use only `cargo`, `rustc` and `rust-std`; the dev shell's toolchain adds clippy, rust-analyzer, rust-src and nightly rustfmt.
 
 The dependency build sees every workspace member at version 0.0.0, so a release's version bump does not change it: only a dependency change rebuilds the dependencies. A path dependency on a workspace member must therefore carry no `version` requirement.
 

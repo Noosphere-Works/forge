@@ -219,15 +219,6 @@
             inherit workspace;
             crate = "shared";
           };
-          # The fixture's dev shell: `tool`'s test runs `git --version`, so the
-          # `test` check passes only with the shell's inputs.
-          devShell = pkgs.mkShell {
-            packages = [
-              workspace.toolchain
-              pkgs.git
-            ];
-          };
-          rustChecks = rust.checks { inherit workspace devShell; };
           # The release targets of `tool` on each build system.
           targets =
             {
@@ -252,7 +243,6 @@
             workspace = bun;
             package = "shared";
           };
-          typescriptChecks = typescript.checks { inherit pkgs root; };
           # A web build of `api`, eval-only: the backend URLs reach the build as
           # environment attributes. One backend has a `fly.toml`, one has none.
           backendUrls = typescript.backendUrls {
@@ -388,17 +378,6 @@
             # The library builds and installs nothing.
             rust-shared = shared.package;
 
-            # The workspace's `build`, `clippy`, `fmt` and `test`; `test` needs
-            # git from the dev shell.
-            rust-checks =
-              assert expect "rust-checks names" (builtins.attrNames rustChecks) [
-                "build"
-                "clippy"
-                "fmt"
-                "test"
-              ];
-              pkgs.linkFarm "rust-checks" rustChecks;
-
             # Eval-only: the release targets for this system of `tool`, of
             # `crate/declared` from its manifest or an argument, and the
             # names and declarations `rust.cli` refuses.
@@ -503,15 +482,6 @@
                 "https://forge-tool.fly.dev";
               assert builtins.isString web.package.drvPath;
               evaluated "typescript-web";
-
-            # Eval-only: the lint and format checks need the network.
-            typescript-checks =
-              assert expect "typescript-checks names" (builtins.attrNames typescriptChecks) [
-                "typescript-build"
-                "typescript-check"
-              ];
-              assert drvPaths typescriptChecks;
-              evaluated "typescript-checks";
 
             # Eval-only: `fetched` picks this system's artefact and refuses a
             # system without one; each tool, and postgres, evaluates.

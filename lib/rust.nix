@@ -30,7 +30,6 @@ let
       # inherits the workspace's.
       version = if builtins.isString version then version else "0.0.0";
       cargoExtraArgs = "--locked --package ${crate}";
-      cargoTestExtraArgs = "--package ${crate}";
     };
 
   # The Darwin recipe, as attributes to merge into a derivation's arguments:
@@ -187,14 +186,11 @@ in
       # `toolchain` adds rust-analyzer, rust-src and nightly rustfmt.
       buildComponents = [
         "cargo"
-        "clippy"
         "rustc"
         "rust-std"
       ];
       buildToolchain = fenixPkgs.stable.withComponents buildComponents;
       craneLib = (inputs.crane.mkLib pkgs).overrideToolchain buildToolchain;
-      # `cargo fmt` reads the project's nightly rustfmt options.
-      fmtCraneLib = (inputs.crane.mkLib pkgs).overrideToolchain toolchain;
       # Keep the sources and fixtures each crate embeds or reads (templates,
       # SurrealQL, guides) beside the cargo files: all of its `src/` and `tests/`.
       sourceFilter =
@@ -209,7 +205,7 @@ in
       commonArgs = {
         inherit src;
         strictDeps = true;
-        # Packages build without running the tests; `checks.test` runs them.
+        # Packages build without running the tests; `np check` runs them.
         doCheck = false;
       };
       # The dependency build sees every workspace member at version 0.0.0, so
@@ -280,13 +276,7 @@ in
             cargoVendorDir = lib.vendorCargoDeps { inherit (args) src; };
           }
         );
-      cargoArtifacts = dependenciesOf craneLib (
-        commonArgs
-        // {
-          # The dependencies build for the tests too, so the checks reuse them.
-          doCheck = true;
-        }
-      );
+      cargoArtifacts = dependenciesOf craneLib commonArgs;
       # The cross targets import the nixpkgs `pkgs` comes from, as np's
       # fragments import the project's `nixpkgs` input.
       windowsPkgs = import pkgs.path {
@@ -328,7 +318,6 @@ in
         toolchain
         buildToolchain
         craneLib
-        fmtCraneLib
         sourceFilter
         src
         commonArgs
@@ -625,7 +614,7 @@ in
       );
     };
 
-  # A library crate: built and tested, with nothing to install or release.
+  # A library crate: built, with nothing to install or release.
   library =
     { workspace, crate }:
     {
@@ -635,48 +624,6 @@ in
           # A library has nothing to install: the build compiles it and leaves
           # `$out` empty.
           installPhaseCommand = "mkdir -p $out";
-        }
-      );
-    };
-
-  # The workspace's checks. `devShell` is the project's own dev shell: the
-  # tests run with its `nativeBuildInputs`. `defaultPackage` is what `build`
-  # builds, the project's `packages.default`.
-  checks =
-    {
-      workspace,
-      devShell,
-      defaultPackage ? workspace.defaultPackage,
-    }:
-    let
-      inherit (workspace)
-        craneLib
-        fmtCraneLib
-        commonArgs
-        cargoArtifacts
-        src
-        ;
-    in
-    {
-      build = defaultPackage;
-      clippy = craneLib.cargoClippy (
-        commonArgs
-        // {
-          inherit cargoArtifacts;
-          cargoClippyExtraArgs = "--all-targets --all-features -- --deny warnings";
-        }
-      );
-      fmt = fmtCraneLib.cargoFmt {
-        inherit src;
-      };
-      test = craneLib.cargoTest (
-        commonArgs
-        // {
-          inherit cargoArtifacts;
-          # `commonArgs` skips the tests for the packages; this check runs them.
-          doCheck = true;
-          # Tests may shell out to what the dev shell provides, such as git and jj.
-          nativeBuildInputs = devShell.nativeBuildInputs;
         }
       );
     };
