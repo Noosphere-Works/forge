@@ -4,7 +4,9 @@
 # per release target `plan` found in the flake's
 # `legacyPackages.<system>.npRelease.<piece>.targets`, each on its system's runner and in
 # parallel with the others, and builds that target's install prefix, inspects every file in
-# it with the `lib.release.inspect` of the forge the project's flake locks, and packs it.
+# it with the `lib.release.inspect` of the forge the project's flake locks, and packs it. A
+# desktop app's `darwin-aarch64` target is its `<Title>.app` bundle, which the job seals ad
+# hoc before inspecting it, and starts from the packed archive.
 # `publish`, the only job allowed to write, creates the GitHub release once every job it
 # needs passed; a piece with no targets publishes with no assets.
 #
@@ -29,7 +31,7 @@ on:
                 required: true
                 type: string
             kind:
-                description: cli, backend, web, library, flake or unknown
+                description: cli, desktop, backend, web, library, flake or unknown
                 required: true
                 type: string
             package:
@@ -311,23 +313,27 @@ jobs:
             - name: Build, inspect and pack the target
               env:
                   PIECE: ${{ inputs.piece }}
+                  KIND: ${{ inputs.kind }}
                   TARGET: ${{ matrix.target }}
                   SYSTEM: ${{ matrix.system }}
                   TARGET_SHA: ${{ inputs.target_sha }}
                   ASSETS: ${{ runner.temp }}/assets
                   NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
               run: |
-                  # Build, inspect and pack one of a piece's release targets, a CLI's or a flake
-                  # piece's alike: the one the flake lists as
+                  # Build, inspect and pack one of a piece's release targets, a CLI's, a desktop
+                  # app's or a flake piece's alike: the one the flake lists as
                   # `legacyPackages.<system>.npRelease.<piece>.targets.<target>`, an install
-                  # prefix packed whole as `<piece>-<target>.tar.gz` (`./bin/<piece>`, …).
+                  # prefix packed whole as `<piece>-<target>.tar.gz` (`./bin/<piece>`, …; a
+                  # desktop app's `./<Title>.app`).
                   #
-                  # Reads PIECE, TARGET, SYSTEM (the system this runner builds),
+                  # Reads PIECE, KIND, TARGET, SYSTEM (the system this runner builds),
                   # TARGET_SHA, ASSETS (the directory the archive lands in), NP_GIT_TOKEN and
                   # the inspector recipe at $RUNNER_TEMP/inspect.nix. Whatever builds it, every
                   # file in the prefix must pass the inspector: a Linux executable static
                   # (musl), a Windows one free of unshipped mingw runtime DLLs, a macOS one
-                  # signed, none linking /nix/store. The job does not run the packed binary.
+                  # signed, none linking /nix/store; a desktop app's bundle sealed, its code in
+                  # Apple's places and linking only macOS's libraries. The job runs no CLI; a
+                  # desktop app is started once from the packed archive.
                   # macOS ships bash 3.2: no mapfile or associative arrays here.
                   set -euo pipefail
 
@@ -354,6 +360,9 @@ jobs:
                     linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64) ;;
                     *) fail "$TARGET is not a target this workflow builds" ;;
                   esac
+                  if [ "$KIND" = desktop ] && [ "$TARGET" != darwin-aarch64 ]; then
+                    fail "forge releases a desktop app for darwin-aarch64 only, not $TARGET"
+                  fi
 
                   build=$(mktemp -d)
                   out="$build/$TARGET"
@@ -368,6 +377,25 @@ jobs:
                   cp -R "$out/." "$prefix/"
                   chmod -R u+w "$prefix"
 
+                  # A desktop app's target is its bundle, `<Title>.app`, named by the target's
+                  # `passthru.bundle`. The runner's codesign seals it ad hoc, so the signing
+                  # identity lives in this one place; the seal records each helper in
+                  # `Contents/Helpers/` and each framework as nested code, keeping their own ad
+                  # hoc signatures, which forge's build gave them.
+                  bundle=""
+                  if [ "$KIND" = desktop ]; then
+                    bundle=$(nix eval --raw ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.bundle") \
+                      || fail "$TARGET has no passthru.bundle naming its <Title>.app"
+                    case "$bundle" in
+                      */* | .app | ..app) fail "$TARGET's passthru.bundle is \"$bundle\", not a <Title>.app name" ;;
+                      ?*.app) ;;
+                      *) fail "$TARGET's passthru.bundle is \"$bundle\", not a <Title>.app name" ;;
+                    esac
+                    [ -d "$prefix/$bundle" ] || fail "$TARGET holds no $bundle"
+                    codesign --force --sign - --timestamp=none "$prefix/$bundle" \
+                      || fail "codesign could not seal $bundle"
+                  fi
+
                   # FLAKE pins the checkout at TARGET_SHA (shallow: actions/checkout fetches
                   # one commit).
                   FLAKE="git+file://$PWD?rev=$TARGET_SHA&shallow=1"
@@ -375,7 +403,7 @@ jobs:
                   inspector=$(nix build --impure --expr "import \"$RUNNER_TEMP/inspect.nix\"" \
                     --no-link --print-out-paths --print-build-logs) \
                     || fail "the inspector from the flake's forge did not build"
-                  if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE"; then
+                  if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE" "$KIND"; then
                     fail "$TARGET did not pass inspection"
                   fi
 
@@ -385,6 +413,43 @@ jobs:
                   # The archive is the whole prefix.
                   tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$prefix" .
                   ls -l "$ASSETS"
+
+                  # A desktop app starts from its archive, unpacked to a fresh folder: 20 s
+                  # after `open` the process running the bundle's executable is alive, and its
+                  # output holds no panic. Then it is stopped.
+                  if [ "$KIND" = desktop ]; then
+                    # The real path: `ps` shows the one the executable runs from.
+                    fresh=$(cd "$(mktemp -d "$RUNNER_TEMP/start.XXXXXX")" && pwd -P)
+                    tar xzf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$fresh"
+                    logs=$(mktemp -d "$RUNNER_TEMP/logs.XXXXXX")
+                    : > "$logs/stdout"
+                    : > "$logs/stderr"
+                    open -n -W --stdout "$logs/stdout" --stderr "$logs/stderr" "$fresh/$bundle" &
+                    opened=$!
+                    sleep 20
+                    # The process whose command runs `Contents/MacOS/<piece>` from the fresh
+                    # folder, which holds the bundle alone. Both are matched as plain text,
+                    # without the title between them: `ps` escapes a title's non-ASCII
+                    # characters, and macOS hands the path over decomposed.
+                    running=$(ps -axww -o pid=,command= \
+                      | FRESH="$fresh/" EXECUTABLE="/Contents/MacOS/$PIECE" \
+                        awk 'index($0, ENVIRON["FRESH"]) && index($0, ENVIRON["EXECUTABLE"]) { print $1 }')
+                    while read -r pid; do
+                      if [ -n "$pid" ]; then
+                        kill "$pid" || true
+                      fi
+                    done <<< "$running"
+                    wait "$opened" || true
+                    echo "$bundle's output:"
+                    cat "$logs/stdout" "$logs/stderr"
+                    if [ -z "$running" ]; then
+                      fail "$bundle was not running 20 s after it was opened"
+                    fi
+                    if grep -qF 'panicked at' "$logs/stdout" "$logs/stderr"; then
+                      fail "$bundle panicked after it was opened"
+                    fi
+                    echo "$PIECE: $bundle was running 20 s after it was opened"
+                  fi
             - uses: actions/upload-artifact@v4
               with:
                   name: ${{ inputs.tag }}-${{ matrix.target }}
@@ -429,7 +494,7 @@ jobs:
                   # {target, system, runner} `plan` found), ASSETS (the directory holding the
                   # archives; absent for a piece with no targets) and GH_TOKEN. A piece publishes
                   # one archive, `<piece>-<target>.tar.gz`, per listed target, and nothing else;
-                  # a CLI lists at least one.
+                  # a CLI or a desktop app lists at least one.
                   set -euo pipefail
 
                   fail() {
@@ -462,6 +527,9 @@ jobs:
                   fi
                   if [ "$KIND" = cli ] && [ -z "$listed" ]; then
                     fail "a CLI release needs its archives, and TARGETS lists no target"
+                  fi
+                  if [ "$KIND" = desktop ] && [ -z "$listed" ]; then
+                    fail "a desktop app's release needs its archives, and TARGETS lists no target"
                   fi
 
                   expected=" " missing=""

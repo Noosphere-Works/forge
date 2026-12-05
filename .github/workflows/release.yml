@@ -302,8 +302,8 @@ jobs:
                     fi
 
                     case "$kind" in
-                      cli | backend | web | library | flake | unknown) ;;
-                      *) problem "$piece: kind \"$kind\" is not cli, backend, web, library, flake or unknown" ;;
+                      cli | desktop | backend | web | library | flake | unknown) ;;
+                      *) problem "$piece: kind \"$kind\" is not cli, desktop, backend, web, library, flake or unknown" ;;
                     esac
                     if [ "$package" != "$piece" ] && [ "$package" != "typescript-$piece" ]; then
                       problem "$piece: package \"$package\" is neither $piece nor typescript-$piece"
@@ -369,11 +369,12 @@ jobs:
 
                   # Set the `targets` of release `index` in `planned`: every target its flake
                   # lists under `legacyPackages.<system>.npRelease.<piece>.targets` for a system
-                  # in `runners`, with the runner that builds it. A CLI or a flake piece must have
-                  # that entry on every runner's system; any other piece has targets only on the
-                  # systems where it has one. An empty attrset adds nothing; a CLI still needs at
-                  # least one target in all, a flake piece may have none and publish its note
-                  # alone.
+                  # in `runners`, with the runner that builds it. A CLI, a desktop app or a flake
+                  # piece must have that entry on every runner's system; any other piece has
+                  # targets only on the systems where it has one. An empty attrset adds nothing; a
+                  # CLI or a desktop app still needs at least one target in all, a flake piece may
+                  # have none and publish its note alone. A desktop app's `darwin-aarch64` is its
+                  # bundle, built on the macOS runner.
                   plan_targets() {
                     local index=$1 piece kind targets='[]' systems="" system runner present listed entries twice target
                     piece=$(jq -r --argjson i "$index" '.[$i].piece' <<< "$checked")
@@ -390,7 +391,7 @@ jobs:
                         fi
                         if [ "$present" != true ]; then
                           case "$kind" in
-                            cli | flake) problem "$piece: the flake has no legacyPackages.$system.npRelease.$piece" ;;
+                            cli | desktop | flake) problem "$piece: the flake has no legacyPackages.$system.npRelease.$piece" ;;
                           esac
                           continue
                         fi
@@ -410,7 +411,7 @@ jobs:
                         targets=$(jq -c --argjson entries "$entries" '. + $entries' <<< "$targets")
                       done <<< "$runners"
 
-                      if [ "$kind" = cli ] && [ "$(jq length <<< "$targets")" -eq 0 ]; then
+                      if { [ "$kind" = cli ] || [ "$kind" = desktop ]; } && [ "$(jq length <<< "$targets")" -eq 0 ]; then
                         problem "$piece: the flake lists no release targets for $systems"
                       fi
                       # Each target is one job and one archive, so one system builds it.

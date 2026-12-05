@@ -1335,6 +1335,111 @@
                     || { cat $folder/testBuildFailure.log >&2; exit 1; }
                   touch $out
                 '';
+
+            # The release inspector on the app's bundle, sealed as the release
+            # job seals it (`codesign --force --sign - --timestamp=none`): the
+            # bundle passes, and each fault fails it with its own one problem
+            # (a second entry beside the bundle, a missing Info.plist key, a
+            # store library, Mach-O code in `Contents/libexec/`, a second file
+            # in `MacOS/`, a seal broken after sealing, code needing a newer
+            # macOS than the plist's minimum). The CLI's prefix still passes
+            # under the CLI's rules, and a desktop app is refused off
+            # `darwin-aarch64`. `codesign` and `plutil` are macOS's own, as on
+            # the release runner, so a sandboxed builder must be relaxed.
+            release-inspect-desktop =
+              let
+                bundle = desktopApp.release.targets.darwin-aarch64;
+                # A helper linking the store's zlib, and one needing macOS 15.
+                faulty = pkgs.runCommandCC "release-inspect-faulty" { buildInputs = [ pkgs.zlib ]; } ''
+                  mkdir -p $out/bin
+                  printf '#include <zlib.h>\n#include <stdio.h>\nint main(void) { puts(zlibVersion()); return 0; }\n' > zlinked.c
+                  cc -o $out/bin/zlinked zlinked.c -lz
+                  printf 'int main(void) { return 0; }\n' > newer.c
+                  cc -mmacosx-version-min=15.0 -o $out/bin/newer newer.c
+                '';
+              in
+              pkgs.runCommand "release-inspect-desktop"
+                {
+                  __noChroot = true;
+                  nativeBuildInputs = [
+                    (lib.release.inspect { inherit pkgs; })
+                    pkgs.cctools
+                  ];
+                }
+                ''
+                  export HOME=$TMPDIR
+                  mkdir apple
+                  ln -s /usr/bin/codesign /usr/bin/plutil apple/
+                  export PATH=$PATH:$PWD/apple
+                  app="Forge Café Demo.app"
+
+                  # A writable copy of the bundle, as the release job makes.
+                  copy() {
+                    mkdir "$1"
+                    cp -R ${bundle}/. "$1"/
+                    chmod -R u+w "$1"
+                  }
+                  seal() {
+                    codesign --force --sign - --timestamp=none "$1/$app"
+                  }
+                  # The prefix `$1` fails with `$2` as its one problem.
+                  refused() {
+                    if forge-release-inspect darwin-aarch64 "$1" app desktop 2> "$1.log"; then
+                      echo "the $1 prefix passed" >&2
+                      exit 1
+                    fi
+                    printf 'app: the darwin-aarch64 prefix cannot be released:\n  %s\n' "$2" > "$1.expected"
+                    diff "$1.expected" "$1.log" >&2 || { echo "the $1 prefix failed otherwise" >&2; exit 1; }
+                  }
+
+                  copy good
+                  seal good
+                  forge-release-inspect darwin-aarch64 good app desktop
+
+                  copy entry
+                  echo readme > entry/README.txt
+                  seal entry
+                  refused entry ".: holds $app, README.txt; a desktop app's prefix holds one entry, its <Title>.app bundle"
+
+                  copy key
+                  plutil -remove CFBundleDisplayName "key/$app/Contents/Info.plist"
+                  seal key
+                  refused key "$app/Contents/Info.plist: has no CFBundleDisplayName"
+
+                  copy store
+                  cp ${faulty}/bin/zlinked "store/$app/Contents/Helpers/zlinked"
+                  seal store
+                  library=$(otool -L ${faulty}/bin/zlinked | awk 'NR > 1 && /\/nix\/store\// { print $1 }')
+                  refused store "$app/Contents/Helpers/zlinked: links a library outside macOS and the bundle: $library"
+
+                  copy libexec
+                  mkdir "libexec/$app/Contents/libexec"
+                  cp "libexec/$app/Contents/Helpers/cli" "libexec/$app/Contents/libexec/cli"
+                  seal libexec
+                  refused libexec "$app/Contents/libexec/cli: is Mach-O code outside Contents/MacOS/, Contents/Helpers/ and Contents/Frameworks/"
+
+                  copy executable
+                  cp "executable/$app/Contents/Helpers/cli" "executable/$app/Contents/MacOS/cli"
+                  seal executable
+                  refused executable "$app/Contents/MacOS/cli: is in Contents/MacOS/, which holds the app's executable alone; a helper tool goes flat in Contents/Helpers/"
+
+                  copy seal
+                  seal seal
+                  printf x >> "seal/$app/Contents/Resources/AppIcon.icns"
+                  refused seal "$app: is not validly sealed (codesign --verify --deep --strict): $app: a sealed resource is missing or invalid"
+
+                  copy minos
+                  cp ${faulty}/bin/newer "minos/$app/Contents/Helpers/newer"
+                  seal minos
+                  refused minos "$app/Contents/Helpers/newer: needs macOS 15.0, newer than LSMinimumSystemVersion ${pkgs.stdenv.hostPlatform.darwinMinVersion}"
+
+                  forge-release-inspect darwin-aarch64 ${desktopCli.release.targets.darwin-aarch64} cli cli
+                  status=0
+                  forge-release-inspect linux-x86_64 good app desktop 2> linux.log || status=$?
+                  [ "$status" = 2 ] && grep -qxF 'app: forge releases a desktop app for darwin-aarch64 only, not linux-x86_64' linux.log \
+                    || { echo "a desktop app off darwin-aarch64 exited $status:" >&2; cat linux.log >&2; exit 1; }
+                  touch $out
+                '';
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
             # The app's Linux `package`, built in Nix: the prefix with the
