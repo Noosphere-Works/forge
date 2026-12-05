@@ -62,7 +62,8 @@
           # every kind; `crate/declared`, a CLI that declares its release
           # targets and kinds it answers badly; `crate/shared`, a library)
           # and a bun workspace (`package/api`, a backend; `package/shared`, a
-          # library).
+          # library). `fixture/desktop/` is a second Cargo workspace, with a
+          # desktop app.
           root = ./fixture;
 
           workspace = rust.workspace { inherit pkgs system root; };
@@ -218,6 +219,106 @@
           shared = rust.library {
             inherit workspace;
             crate = "shared";
+          };
+
+          # `fixture/desktop/`: a desktop app (`crate/app`, marked by
+          # `[package.metadata.np.desktop]`, needing no window toolkit), a
+          # CLI (`crate/cli`) and a library (`crate/library`) both depend on.
+          desktopRoot = root + "/desktop";
+          desktopWorkspace = rust.workspace {
+            inherit pkgs system;
+            root = desktopRoot;
+          };
+          # The workspace at `at` as a system a desktop app builds on sees
+          # it, evaluated from any host.
+          workspaceOn =
+            system: at:
+            rust.workspace {
+              pkgs = nixpkgs.legacyPackages.${system};
+              inherit system;
+              root = at;
+            };
+          windowSystems = [
+            "aarch64-darwin"
+            "x86_64-linux"
+          ];
+          drvPathsOf = map (drv: drv.drvPath or (toString drv));
+          # The derivations every input list of `drv` names.
+          inputsOf =
+            drv:
+            drvPathsOf (
+              drv.nativeBuildInputs or [ ]
+              ++ drv.buildInputs or [ ]
+              ++ drv.propagatedBuildInputs or [ ]
+              ++ drv.propagatedNativeBuildInputs or [ ]
+            );
+          # On `system`, the desktop workspace's shared builds and every build
+          # of its siblings, the cross targets' included.
+          siblingsOn =
+            system:
+            let
+              on = workspaceOn system desktopRoot;
+              cli = rust.cli {
+                workspace = on;
+                crate = "cli";
+              };
+              binaries = [
+                cli.package.binary
+              ]
+              ++ map (target: target.binary) (builtins.attrValues cli.release.targets);
+            in
+            [
+              on.cargoArtifacts
+              on.defaultPackage
+              (rust.library {
+                workspace = on;
+                crate = "library";
+              }).package
+            ]
+            ++ binaries
+            ++ map (binary: binary.cargoArtifacts) binaries;
+          # What the carrier holds on each system, as `window` gives it and as
+          # the proofs settled it.
+          carrierOn =
+            system:
+            let
+              inherit ((workspaceOn system desktopRoot).window) devInputs runEnvironment;
+            in
+            {
+              nativeBuildInputs = drvPathsOf devInputs.nativeBuildInputs;
+              buildInputs = drvPathsOf devInputs.buildInputs;
+              inherit runEnvironment;
+            };
+          carriers = {
+            aarch64-darwin = {
+              nativeBuildInputs = [ ];
+              buildInputs = [ ];
+              runEnvironment = { };
+            };
+            x86_64-linux =
+              let
+                linux = nixpkgs.legacyPackages.x86_64-linux;
+              in
+              {
+                nativeBuildInputs = drvPathsOf [ linux.pkg-config ];
+                buildInputs = drvPathsOf [
+                  linux.libxkbcommon
+                  linux.libxcb
+                  linux.fontconfig
+                ];
+                runEnvironment = {
+                  LD_LIBRARY_PATH = "${linux.wayland}/lib:${linux.vulkan-loader}/lib:${linux.libglvnd}/lib";
+                  VK_DRIVER_FILES = "${linux.mesa}/share/vulkan/icd.d:/run/opengl-driver/share/vulkan/icd.d";
+                };
+              };
+          };
+          # The dependency build of the desktop workspace without leaving its
+          # desktop app out: what the shared builds were before the kind.
+          wholeArtifacts = desktopWorkspace.dependenciesOf desktopWorkspace.craneLib desktopWorkspace.commonArgs;
+          # `rust.cli` on the desktop app, which it refuses.
+          cliOnDesktop = rust.cli {
+            workspace = desktopWorkspace;
+            crate = "app";
           };
           # The release targets of `tool` on each build system.
           targets =
@@ -446,7 +547,126 @@
                       (builtins.mapAttrs (_: target: target.drvPath) tool.release.targets);
               # Each target keeps its raw build as `binary`.
               assert drvPaths (builtins.mapAttrs (_: target: target.binary) tool.release.targets);
+              # A crate with `[package.metadata.np.desktop]` is a desktop app:
+              # `rust.cli` stops evaluation of its `package` and its targets,
+              # and builds its unmarked sibling.
+              assert expect "rust-release-targets desktop refused"
+                {
+                  package = (builtins.tryEval cliOnDesktop.package.drvPath).success;
+                  targets = (builtins.tryEval (builtins.attrNames cliOnDesktop.release.targets)).success;
+                }
+                {
+                  package = false;
+                  targets = false;
+                };
+              assert builtins.isString
+                (rust.cli {
+                  workspace = desktopWorkspace;
+                  crate = "cli";
+                }).package.drvPath;
               evaluated "rust-release-targets";
+
+            # Eval-only, for each system a desktop app builds on, from any
+            # host. Without a desktop app, the shared builds are the
+            # dependency build of `commonArgs` and the package built on it, as
+            # before the kind. With one, they take `--workspace` and exclude
+            # it, every sibling build uses them or its own, and none takes a
+            # window input. The carrier holds the proofs' lists; a system the
+            # kind does not build on has none.
+            rust-window =
+              assert builtins.all (
+                system:
+                let
+                  plain = workspaceOn system root;
+                  plainArtifacts = plain.dependenciesOf plain.craneLib plain.commonArgs;
+                  on = workspaceOn system desktopRoot;
+                  window = carrierOn system;
+                  windowInputs = window.nativeBuildInputs ++ window.buildInputs;
+                  piece =
+                    crate:
+                    (rust.cli {
+                      workspace = on;
+                      inherit crate;
+                    }).package.binary;
+                in
+                expect "rust-window ${system} members"
+                  {
+                    plain = plain.window.members;
+                    desktop = on.window.members;
+                  }
+                  {
+                    plain = [ ];
+                    desktop = [ "app" ];
+                  }
+                &&
+                  expect "rust-window ${system} identity"
+                    {
+                      cargoArtifacts = plain.cargoArtifacts.drvPath;
+                      defaultPackage = plain.defaultPackage.drvPath;
+                    }
+                    {
+                      cargoArtifacts = plainArtifacts.drvPath;
+                      defaultPackage =
+                        (plain.craneLib.buildPackage (plain.commonArgs // { cargoArtifacts = plainArtifacts; })).drvPath;
+                    }
+                &&
+                  expect "rust-window ${system} shared builds"
+                    (map (drv: pkgs.lib.hasInfix "--locked --workspace --exclude app " drv.buildPhase) [
+                      on.cargoArtifacts
+                      on.defaultPackage
+                      plain.cargoArtifacts
+                      plain.defaultPackage
+                    ])
+                    [
+                      true
+                      true
+                      false
+                      false
+                    ]
+                &&
+                  expect "rust-window ${system} sibling artefacts" (piece "cli").cargoArtifacts.drvPath
+                    on.cargoArtifacts.drvPath
+                && expect "rust-window ${system} carrier" window carriers.${system}
+                && expect "rust-window ${system} siblings' window inputs" (builtins.filter (
+                  drv: builtins.any (input: builtins.elem input windowInputs) (inputsOf drv)
+                ) (siblingsOn system)) [ ]
+              ) windowSystems;
+              assert expect "rust-window aarch64-linux"
+                {
+                  members = (workspaceOn "aarch64-linux" desktopRoot).window.members;
+                  devInputs =
+                    (builtins.tryEval (workspaceOn "aarch64-linux" desktopRoot).window.devInputs.drvPath).success;
+                  runEnvironment =
+                    (builtins.tryEval (workspaceOn "aarch64-linux" desktopRoot).window.runEnvironment).success;
+                }
+                {
+                  members = [ "app" ];
+                  devInputs = false;
+                  runEnvironment = false;
+                };
+              evaluated "rust-window";
+
+            # The desktop workspace's dependency build compiles its siblings and
+            # not its desktop app, which the same build without the exclusion
+            # does compile; its package installs the CLI alone.
+            rust-window-artefacts =
+              pkgs.runCommand "rust-window-artefacts" { nativeBuildInputs = [ pkgs.zstd ]; }
+                ''
+                  # The targets a dependency build compiled, by name: each
+                  # leaves a `bin-<name>` or `lib-<name>` fingerprint.
+                  compiled() {
+                    tar --zstd -tf "$1/target.tar.zst" > listing
+                    { grep fingerprint listing || true; } | { grep -oE '/(bin|lib)-[A-Za-z0-9_]+$' || true; } \
+                      | sed 's|^/[a-z]*-||' | LC_ALL=C sort -u | tr '\n' ' '
+                  }
+                  shared=$(compiled ${desktopWorkspace.cargoArtifacts})
+                  [ "$shared" = "cli library " ] || { echo "the shared dependency build compiled: $shared" >&2; exit 1; }
+                  whole=$(compiled ${wholeArtifacts})
+                  [ "$whole" = "app cli library " ] || { echo "the dependency build without the exclusion compiled: $whole" >&2; exit 1; }
+                  installed=$(cd ${desktopWorkspace.defaultPackage}/bin && ls | tr '\n' ' ')
+                  [ "$installed" = "cli " ] || { echo "the shared package installs: $installed" >&2; exit 1; }
+                  touch $out
+                '';
 
             # The backend's bundle runs under bun and prints the greeting it
             # imports from the `shared` workspace member.

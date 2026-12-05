@@ -160,7 +160,8 @@ in
   inherit portableDarwin;
 
   # The Cargo workspace at `root`, its crates under `crateDir`, built for
-  # `system` with `pkgs`.
+  # `system` with `pkgs`. Its shared builds leave out the desktop apps,
+  # which `window` names with what their windows need.
   workspace =
     {
       pkgs,
@@ -276,7 +277,66 @@ in
             cargoVendorDir = lib.vendorCargoDeps { inherit (args) src; };
           }
         );
-      cargoArtifacts = dependenciesOf craneLib commonArgs;
+      # Each member's `Cargo.toml`, at a path the root `Cargo.toml` lists
+      # under `[workspace] members`, as np reads them.
+      memberManifests = map (
+        member: builtins.fromTOML (builtins.readFile (root + "/${member}/Cargo.toml"))
+      ) ((builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).workspace.members or [ ]);
+      # The desktop apps, by package name: the members whose manifest has
+      # `[package.metadata.np.desktop]`, the key np detects the kind by. Its
+      # presence decides, whatever its value.
+      desktopMembers = map (toml: toml.package.name) (
+        builtins.filter (toml: (toml.package.metadata.np or { }) ? desktop) memberManifests
+      );
+      # The arguments of the shared, workspace-wide builds. They leave every
+      # desktop app out (`--workspace` and an `--exclude` for each), so no
+      # sibling's build compiles a window toolkit. Without a desktop app they
+      # are `commonArgs`, and every derivation is what it was before the
+      # desktop kind: the root's default members, all of them when the root
+      # names none.
+      sharedArgs =
+        if desktopMembers == [ ] then
+          commonArgs
+        else
+          commonArgs
+          // {
+            cargoExtraArgs =
+              "--locked --workspace"
+              + pkgs.lib.concatMapStrings (member: " --exclude ${pkgs.lib.escapeShellArg member}") desktopMembers;
+          };
+      cargoArtifacts = dependenciesOf craneLib sharedArgs;
+      # What a desktop app's window needs, on each system it builds on. On
+      # macOS nixpkgs' default SDK links the toolkit and the default linker
+      # suffices, so nothing is added. On Linux the build finds the window
+      # libraries through pkg-config, and a window process opens Wayland,
+      # the Vulkan loader and libglvnd by name; the loader reads only
+      # nixpkgs' Mesa drivers and NixOS's system drivers, never a host's.
+      windowInputs =
+        {
+          aarch64-darwin = {
+            nativeBuildInputs = [ ];
+            buildInputs = [ ];
+            runEnvironment = { };
+          };
+          x86_64-linux = {
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [
+              pkgs.libxkbcommon
+              pkgs.libxcb
+              pkgs.fontconfig
+            ];
+            runEnvironment = {
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+                pkgs.wayland
+                pkgs.vulkan-loader
+                pkgs.libglvnd
+              ];
+              VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d:/run/opengl-driver/share/vulkan/icd.d";
+            };
+          };
+        }
+        .${system}
+          or (throw "forge rust.workspace: a desktop app builds on aarch64-darwin and x86_64-linux, so `window.devInputs` and `window.runEnvironment` have nothing for ${system}");
       # The cross targets import the nixpkgs `pkgs` comes from, as np's
       # fragments import the project's `nixpkgs` input.
       windowsPkgs = import pkgs.path {
@@ -358,11 +418,23 @@ in
         };
       };
       defaultPackage = craneLib.buildPackage (
-        commonArgs
+        sharedArgs
         // {
           inherit cargoArtifacts;
         }
       );
+      # The desktop apps and what their windows need, for a project's dev
+      # shell to take: `inputsFrom = [ window.devInputs ]`, and
+      # `window.runEnvironment` given to window processes alone.
+      window = {
+        members = desktopMembers;
+        # A shell used only to carry the inputs: never entered or built.
+        devInputs = pkgs.mkShell {
+          name = "window-inputs";
+          inherit (windowInputs) nativeBuildInputs buildInputs;
+        };
+        inherit (windowInputs) runEnvironment;
+      };
     };
 
   # A command-line crate: its build, and the portable binaries it ships
@@ -372,7 +444,8 @@ in
   # offers. `files` adds declared files to each prefix, keyed by target and
   # then by path in the prefix. A crate
   # whose manifest lists `[package.metadata.np] generate` kinds ships, in
-  # every prefix, what its native build prints for `--generate <kind>`.
+  # every prefix, what its native build prints for `--generate <kind>`. A
+  # crate with `[package.metadata.np.desktop]` is refused.
   cli =
     {
       workspace,
@@ -594,16 +667,22 @@ in
             '') (builtins.attrNames entries)
           );
     in
-    {
-      package =
-        if native == null && files != { } then
-          throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
-        else
-          assemble (if native == null then system else native) nativeBuild;
-      release.targets = builtins.seq checkedFiles (
-        builtins.seq generate (builtins.mapAttrs assemble selected)
-      );
-    };
+    # A crate with the desktop key is a desktop app, whichever recipe its
+    # flake names: np reads the same key, so a CLI recipe for it means np
+    # and forge disagree on its kind.
+    if (manifest.toml.package.metadata.np or { }) ? desktop then
+      throw "forge rust.cli: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a CLI: build it with `rust.desktop`, as np does for a crate with that key"
+    else
+      {
+        package =
+          if native == null && files != { } then
+            throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
+          else
+            assemble (if native == null then system else native) nativeBuild;
+        release.targets = builtins.seq checkedFiles (
+          builtins.seq generate (builtins.mapAttrs assemble selected)
+        );
+      };
 
   # A server crate: built, released by no target.
   backend =
