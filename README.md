@@ -181,6 +181,29 @@ Each piece builds `--locked --package <crate>` from the whole workspace with `ca
   - `release.targets.linux-x86_64` is the install prefix without its binary: `share/applications/<crate>.desktop` (`Name=<title>`, `Exec`, `Icon` and `StartupWMClass` the crate's name, which is the window's `app_id`), `share/icons/hicolor/512x512/apps/<crate>.png`, and the declared files. The release binary is built outside Nix, with the flake's toolchain and the runner's C toolchain and libraries, so the runner's glibc sets the floor; the job reads `passthru.native`: `crate`, `triple`, `toolchain` (the build toolchain, without `rust-src`, so std's panic locations stay `/rustc/<commit>/…` rather than naming the store), `vendor` (the vendored crates), `rustflags` (`-C linker-features=-lld`, the runner's linker rather than the toolchain's wrapped `ld.lld`, which adds a run path; and `--remap-path-prefix=<vendor>=/cargo/vendor`, so the vendored crates' panic locations do not name the store), `runner` (`ubuntu-22.04`) and `glibc` (`2.35`, that runner's glibc, the floor), `packages` and `runtime` (the apt packages the build and a run need) and `needed` (the shared libraries the binary may name). It places the binary at `bin/<crate>` (Release, below).
   - `package` is the app on this system when the piece targets this system: on `aarch64-darwin`, `Applications/<title>.app` (the release target's bundle) with `bin/<crate>` linking to its executable; on `x86_64-linux`, the prefix with the Nix build at `bin/<crate>`. Otherwise, on any system, it is an empty output.
   - `files` is keyed and checked as for a CLI, over the two targets. A `darwin-aarch64` path is relative to the bundle's `Contents/` and must be `Helpers/<name>` or lie under `Frameworks/` or `Resources/`; forge owns `Info.plist`, `MacOS`, `Resources/AppIcon.icns` and `_CodeSignature`. On `linux-x86_64`, forge owns `bin/<crate>`, the entry and the icon.
+  - Each system builds only its own target, but `checkFiles` evaluates every target's entries on every system. So an entry names its source for the target's own system, never for the system evaluating it, and must evaluate on either. To ship another piece's release as a helper, take that piece's per-target release from the flake's own outputs, `inputs.self.legacyPackages.${system}.npRelease.<piece>.targets.${target}`, with `system` the target's system. A per-system binding such as `self'` names the evaluating system, where the other target does not exist, so evaluation stops there. A desktop app `noema` that ships its project's CLI `noet` and a tool from another flake:
+
+    ```nix
+    noema-files =
+      let
+        noet =
+          system: target: "${inputs.self.legacyPackages.${system}.npRelease.noet.targets.${target}}/bin/noet";
+        tool = system: name: "${inputs.station.packages.${system}.${name}}/bin/${name}";
+      in
+      {
+        darwin-aarch64 = {
+          "Helpers/noet" = noet "aarch64-darwin" "darwin-aarch64";
+          "Helpers/rg" = tool "aarch64-darwin" "rg";
+        };
+        linux-x86_64 = {
+          "libexec/noet/noet" = noet "x86_64-linux" "linux-x86_64";
+          "libexec/noet/rg" = tool "x86_64-linux" "rg";
+        };
+      };
+    noema-piece = inputs.forge.lib.rust.desktop { workspace = rust; crate = "noema"; files = noema-files; };
+    ```
+
+    The other system's entries are evaluated, not built: each system's release job builds only its own target.
 - `lib.rust.portableDarwin { pkgs, binaries }` returns `{ nativeBuildInputs, postFixup }` to merge into a Darwin derivation's arguments (replacing its own of those two): each of `binaries`, paths relative to `$out` such as `[ "bin/helper" ]`, has the store's libiconv relinked to `/usr/lib/libiconv.2.dylib`, the build fails if one still links a `/nix/store` library, and `autoSignDarwinBinariesHook` re-signs it. `rust.cli` builds its Darwin targets with it, and `rust.desktop` its app.
 - `lib.rust.backend { workspace, crate }` returns `{ package }`. A desktop app stops evaluation.
 - `lib.rust.library { workspace, crate }` returns `{ package }`, which installs nothing. A desktop app stops evaluation.
