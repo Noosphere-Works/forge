@@ -6,7 +6,9 @@
 # parallel with the others, and builds that target's install prefix, inspects every file in
 # it with the `lib.release.inspect` of the forge the project's flake locks, and packs it. A
 # desktop app's `darwin-aarch64` target is its `<Title>.app` bundle, which the job seals ad
-# hoc before inspecting it, and starts from the packed archive.
+# hoc before inspecting it, and starts from the packed archive. Its `linux-x86_64` target is
+# an install prefix whose binary the job builds outside Nix, on the runner whose glibc is the
+# floor; `start` then starts that archive on a fresh runner of the same kind.
 # `publish`, the only job allowed to write, creates the GitHub release once every job it
 # needs passed; a piece with no targets publishes with no assets.
 #
@@ -40,6 +42,10 @@ on:
                 type: string
             targets:
                 description: The release targets `plan` found in the flake, as JSON (`[]` when it lists none)
+                required: true
+                type: string
+            starts:
+                description: "The targets `start` starts on a fresh runner, as JSON: {target, runner, runtime} (`[]` for none)"
                 required: true
                 type: string
             target_sha:
@@ -332,8 +338,10 @@ jobs:
                   # file in the prefix must pass the inspector: a Linux executable static
                   # (musl), a Windows one free of unshipped mingw runtime DLLs, a macOS one
                   # signed, none linking /nix/store; a desktop app's bundle sealed, its code in
-                  # Apple's places and linking only macOS's libraries. The job runs no CLI; a
-                  # desktop app is started once from the packed archive.
+                  # Apple's places and linking only macOS's libraries; a desktop app's Linux
+                  # binary dynamic, loading only the system's libraries and no glibc newer than
+                  # the floor. The job runs no CLI; a desktop app's bundle is started once from
+                  # the packed archive, and its Linux archive by `start`.
                   # macOS ships bash 3.2: no mapfile or associative arrays here.
                   set -euo pipefail
 
@@ -360,8 +368,8 @@ jobs:
                     linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64) ;;
                     *) fail "$TARGET is not a target this workflow builds" ;;
                   esac
-                  if [ "$KIND" = desktop ] && [ "$TARGET" != darwin-aarch64 ]; then
-                    fail "forge releases a desktop app for darwin-aarch64 only, not $TARGET"
+                  if [ "$KIND" = desktop ] && [ "$TARGET" != darwin-aarch64 ] && [ "$TARGET" != linux-x86_64 ]; then
+                    fail "forge releases a desktop app for darwin-aarch64 and linux-x86_64 only, not $TARGET"
                   fi
 
                   build=$(mktemp -d)
@@ -383,7 +391,7 @@ jobs:
                   # `Contents/Helpers/` and each framework as nested code, keeping their own ad
                   # hoc signatures, which forge's build gave them.
                   bundle=""
-                  if [ "$KIND" = desktop ]; then
+                  if [ "$KIND" = desktop ] && [ "$TARGET" = darwin-aarch64 ]; then
                     bundle=$(nix eval --raw ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.bundle") \
                       || fail "$TARGET has no passthru.bundle naming its <Title>.app"
                     case "$bundle" in
@@ -396,6 +404,56 @@ jobs:
                       || fail "codesign could not seal $bundle"
                   fi
 
+                  # A desktop app's Linux target is the install prefix around its binary, which
+                  # is built here, outside Nix, and placed at `bin/<piece>`. The target's
+                  # `passthru.native` gives what the build needs: the flake's own toolchain, the
+                  # crates the Nix build vendored and the flags that keep the store out of the
+                  # binary (`--remap-path-prefix` of the vendored crates, and the runner's `cc`
+                  # as the linker); the apt packages holding the window libraries it links; the
+                  # glibc floor, which is this runner's own glibc (`plan` chose the runner the
+                  # target names); and the libraries the binary may need. So the binary is
+                  # linked against this runner's libraries, as a native build: nothing is
+                  # emulated or cross-compiled.
+                  inspection=()
+                  if [ "$KIND" = desktop ] && [ "$TARGET" = linux-x86_64 ]; then
+                    [ "$(uname -m)" = x86_64 ] || fail "$TARGET builds natively on an x86_64 runner, not $(uname -m)"
+                    attribute=".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.native"
+                    native=$(nix eval --json "$attribute") || fail "$TARGET has no passthru.native for its build"
+                    crate=$(jq -r '.crate' <<< "$native")
+                    [ "$crate" = "$PIECE" ] || fail "$TARGET's passthru.native builds $crate, not $PIECE"
+                    triple=$(jq -r '.triple' <<< "$native")
+                    rustflags=$(jq -r '.rustflags' <<< "$native")
+                    glibc=$(jq -r '.glibc' <<< "$native")
+                    needed=$(jq -r '.needed | join(" ")' <<< "$native")
+                    packages=$(jq -r '.packages | join(" ")' <<< "$native")
+                    for package in $packages; do
+                      [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || fail "$TARGET's passthru.native.packages holds \"$package\", not an apt package name"
+                    done
+                    toolchain=$(nix build "$attribute.toolchain" --no-link --print-out-paths --print-build-logs) \
+                      || fail "$TARGET's toolchain did not build"
+                    vendor=$(nix build "$attribute.vendor" --no-link --print-out-paths --print-build-logs) \
+                      || fail "$TARGET's vendored crates did not build"
+
+                    sudo apt-get update -q
+                    # One word per package, checked above.
+                    # shellcheck disable=SC2086
+                    sudo apt-get install -y -q --no-install-recommends $packages
+
+                    [ ! -e "$prefix/bin/$PIECE" ] || fail "$TARGET's prefix already holds bin/$PIECE"
+                    # Outside the dev shell: the runner's `cc`, linker and libraries come first
+                    # on PATH, and the toolchain's `rustc` and `cargo` are named. Only what the
+                    # build needs is passed, with a cargo home of its own.
+                    env -i HOME="$HOME" PATH="/usr/bin:/bin:$toolchain/bin" RUSTC="$toolchain/bin/rustc" \
+                      CARGO_HOME="$build/cargo" RUSTFLAGS="$rustflags" \
+                      "$toolchain/bin/cargo" build --release --locked --offline \
+                      --config "$vendor/config.toml" --target "$triple" --target-dir "$build/target" \
+                      --package "$PIECE" \
+                      || fail "$PIECE did not build for $TARGET"
+                    mkdir -p "$prefix/bin"
+                    cp "$build/target/$triple/release/$PIECE" "$prefix/bin/$PIECE"
+                    inspection=("$glibc" "$needed")
+                  fi
+
                   # FLAKE pins the checkout at TARGET_SHA (shallow: actions/checkout fetches
                   # one commit).
                   FLAKE="git+file://$PWD?rev=$TARGET_SHA&shallow=1"
@@ -403,7 +461,8 @@ jobs:
                   inspector=$(nix build --impure --expr "import \"$RUNNER_TEMP/inspect.nix\"" \
                     --no-link --print-out-paths --print-build-logs) \
                     || fail "the inspector from the flake's forge did not build"
-                  if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE" "$KIND"; then
+                  # bash 3.2 (macOS) treats an empty "${inspection[@]}" as unset.
+                  if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE" "$KIND" ${inspection[@]+"${inspection[@]}"}; then
                     fail "$TARGET did not pass inspection"
                   fi
 
@@ -414,10 +473,10 @@ jobs:
                   tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$prefix" .
                   ls -l "$ASSETS"
 
-                  # A desktop app starts from its archive, unpacked to a fresh folder: 20 s
-                  # after `open` the process running the bundle's executable is alive, and its
-                  # output holds no panic. Then it is stopped.
-                  if [ "$KIND" = desktop ]; then
+                  # A desktop app's bundle starts from its archive, unpacked to a fresh folder:
+                  # 20 s after `open` the process running the bundle's executable is alive, and
+                  # its output holds no panic. Then it is stopped.
+                  if [ -n "$bundle" ]; then
                     # The real path: `ps` shows the one the executable runs from.
                     fresh=$(cd "$(mktemp -d "$RUNNER_TEMP/start.XXXXXX")" && pwd -P)
                     tar xzf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$fresh"
@@ -456,11 +515,102 @@ jobs:
                   path: ${{ runner.temp }}/assets/
                   if-no-files-found: error
 
+    # A desktop app's Linux archive, started where nothing of its build is installed: a fresh
+    # runner of the kind that built it (`plan`'s `starts`, from the target's
+    # `passthru.native`), given only the apt packages the app needs at run time
+    # (`native.runtime`) and the tools the check itself uses. The archive is installed as a
+    # user would install it, into `~/.local`; `ldd` must find every library, and under
+    # `xvfb-run`, on Mesa's software rendering, a visible window whose X11 class is the
+    # piece's name (the window's app id, the launcher entry's `StartupWMClass`) must appear
+    # within 20 s, with no panic in the app's output. The runner image already ships many
+    # run-time libraries, so a pass shows the listed packages suffice there, not that the
+    # list is complete for a bare system.
+    start:
+        name: start ${{ matrix.target }}
+        needs: binary
+        if: fromJSON(inputs.starts)[0] != null
+        strategy:
+            fail-fast: false
+            matrix:
+                include: ${{ fromJSON(inputs.starts) }}
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ${{ inputs.tag }}-${{ matrix.target }}
+                  path: ${{ runner.temp }}/assets
+            - name: Start the app from its archive
+              env:
+                  PIECE: ${{ inputs.piece }}
+                  TARGET: ${{ matrix.target }}
+                  RUNTIME: ${{ matrix.runtime }}
+                  ASSETS: ${{ runner.temp }}/assets
+              run: |
+                  # Install `<piece>-<target>.tar.gz` into ~/.local on this fresh runner and
+                  # start it once under Xvfb, finding its window by class.
+                  #
+                  # Reads PIECE, TARGET, RUNTIME (the apt packages the app needs at run time,
+                  # separated by spaces) and ASSETS (the directory holding the archive).
+                  set -euo pipefail
+
+                  fail() {
+                    echo "$PIECE: $*" >&2
+                    exit 1
+                  }
+
+                  for package in $RUNTIME; do
+                    [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || fail "the run-time packages hold \"$package\", not an apt package name"
+                  done
+                  sudo apt-get update -q
+                  # One word per package, checked above; the last four are the check's own.
+                  # shellcheck disable=SC2086
+                  sudo apt-get install -y -q --no-install-recommends $RUNTIME xvfb xauth mesa-vulkan-drivers xdotool
+
+                  mkdir -p "$HOME/.local"
+                  tar -xzf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$HOME/.local"
+                  app="$HOME/.local/bin/$PIECE"
+                  [ -x "$app" ] || fail "the archive installs no bin/$PIECE"
+                  missing=$(ldd "$app" | grep 'not found' || true)
+                  if [ -n "$missing" ]; then
+                    fail "bin/$PIECE needs libraries the run-time packages do not install: $missing"
+                  fi
+
+                  # Inside the X server's session: start the app, wait up to 20 s for its
+                  # window, stop it. Exits 0 when the window appeared.
+                  cat > "$RUNNER_TEMP/start.sh" <<'SH'
+                  "$APP" > "$LOG" 2>&1 &
+                  started=$!
+                  window=""
+                  for _ in $(seq 20); do
+                    sleep 1
+                    window=$(xdotool search --onlyvisible --class "^$CLASS\$" 2> /dev/null || true)
+                    [ -n "$window" ] && break
+                    kill -0 "$started" 2> /dev/null || break
+                  done
+                  kill "$started" 2> /dev/null || true
+                  wait "$started" 2> /dev/null || true
+                  [ -n "$window" ]
+                  SH
+                  log="$RUNNER_TEMP/app.log"
+                  : > "$log"
+                  status=0
+                  APP="$app" LOG="$log" CLASS="$PIECE" xvfb-run -a bash "$RUNNER_TEMP/start.sh" || status=$?
+                  echo "bin/$PIECE's output:"
+                  cat "$log"
+                  if [ "$status" -ne 0 ]; then
+                    fail "bin/$PIECE showed no window of class $PIECE within 20 s"
+                  fi
+                  if grep -qF 'panicked at' "$log"; then
+                    fail "bin/$PIECE panicked after it started"
+                  fi
+                  echo "$PIECE: bin/$PIECE showed its window, class $PIECE"
+
     publish:
-        needs: [build, binary]
-        # A piece with targets publishes once every target's binary is packed; one with
-        # none once it built, with the binary jobs skipped.
-        if: ${{ !cancelled() && needs.build.result == 'success' && (fromJSON(inputs.targets)[0] == null || needs.binary.result == 'success') }}
+        needs: [build, binary, start]
+        # A piece with targets publishes once every target's binary is packed and every
+        # archive `start` starts has started; one with none once it built, with the binary
+        # and start jobs skipped.
+        if: ${{ !cancelled() && needs.build.result == 'success' && (fromJSON(inputs.targets)[0] == null || needs.binary.result == 'success') && (fromJSON(inputs.starts)[0] == null || needs.start.result == 'success') }}
         runs-on: ubuntu-latest
         permissions:
             contents: write

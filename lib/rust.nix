@@ -1097,6 +1097,7 @@ in
         StartupWMClass=${crate}
         Terminal=false
       '';
+      vendor = craneLib.vendorCargoDeps { inherit (workspace) src; };
       linuxPrefix =
         binary:
         pkgs.runCommand "${crate}-${version}"
@@ -1118,10 +1119,17 @@ in
                     # maps std's `/rustc/<commit>/` paths back to the store,
                     # and panic locations would name it.
                     toolchain = workspace.buildToolchain;
-                    vendor = craneLib.vendorCargoDeps { inherit (workspace) src; };
+                    # The crates the Nix build vendored, read `--offline`
+                    # through `<vendor>/config.toml`.
+                    inherit vendor;
                     # The linker is the runner's `cc`, not the toolchain's
-                    # `ld.lld`, whose Nix wrapper adds a run path.
-                    rustflags = "-C linker-features=-lld";
+                    # `ld.lld`, whose Nix wrapper adds a run path. The
+                    # vendored crates' paths are remapped, so their panic
+                    # locations name `/cargo/vendor/…`, not the store.
+                    rustflags = "-C linker-features=-lld --remap-path-prefix=${vendor}=/cargo/vendor";
+                    # The runner builds against its own glibc, which sets
+                    # the floor: the two move together.
+                    runner = "ubuntu-22.04";
                     glibc = "2.35";
                     # The apt packages the build links against (the image's
                     # own `pkgconf` finds them), and those a run needs.

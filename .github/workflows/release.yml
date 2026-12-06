@@ -49,7 +49,7 @@ on:
                 type: string
                 default: ''
             linux_runner:
-                description: "The runner label for Linux jobs. Empty: ubuntu-latest"
+                description: "The runner label for Linux jobs, except a desktop app's Linux build and start, which run on the runner its target names. Empty: ubuntu-latest"
                 required: false
                 type: string
                 default: ''
@@ -115,7 +115,9 @@ jobs:
                   # {piece, tag, note, kind, package, version}) and NP_GIT_TOKEN; writes
                   # `releases=<json>` to GITHUB_OUTPUT, each release with `targets` added: a
                   # JSON array of {target, system, runner}, empty for a piece whose flake lists
-                  # none. Every problem is reported, each naming its piece, before the run fails.
+                  # none; and `starts`: a JSON array of {target, runner, runtime}, the desktop
+                  # app archives started on a fresh runner, empty for any other piece. Every
+                  # problem is reported, each naming its piece, before the run fails.
                   set -euo pipefail
 
                   # NP_GIT_TOKEN, when set, reads the private github.com repositories the
@@ -374,9 +376,13 @@ jobs:
                   # targets only on the systems where it has one. An empty attrset adds nothing; a
                   # CLI or a desktop app still needs at least one target in all, a flake piece may
                   # have none and publish its note alone. A desktop app's `darwin-aarch64` is its
-                  # bundle, built on the macOS runner.
+                  # bundle, built on the macOS runner. A target whose build runs outside Nix, a
+                  # desktop app's `linux-x86_64`, names its runner in `passthru.native.runner`,
+                  # since that runner's glibc is the binary's floor; it builds there, whatever
+                  # `linux_runner` is, and `starts` lists it with the run-time packages
+                  # (`passthru.native.runtime`) its fresh-runner start installs.
                   plan_targets() {
-                    local index=$1 piece kind targets='[]' systems="" system runner present listed entries twice target
+                    local index=$1 piece kind targets='[]' starts='[]' systems="" system runner present listed entries natives twice target
                     piece=$(jq -r --argjson i "$index" '.[$i].piece' <<< "$checked")
                     kind=$(jq -r --argjson i "$index" '.[$i].kind' <<< "$checked")
 
@@ -408,6 +414,21 @@ jobs:
                           problem "$piece: the flake's $system release targets are not a list of names: $listed"
                           continue
                         fi
+                        if [ "$kind" = desktop ]; then
+                          if ! natives=$(nix eval --json ".#legacyPackages.$system.npRelease.$piece.targets" \
+                            --apply 'builtins.mapAttrs (_: target: if target ? native then { inherit (target.native) runner runtime; } else null)'); then
+                            problem "$piece: the flake's $system release targets' native builds do not evaluate"
+                            continue
+                          fi
+                          if ! jq -e 'all(.[]; . == null or ((.runner | type == "string" and length > 0) and (.runtime | type == "array" and all(.[]; type == "string"))))' <<< "$natives" > /dev/null; then
+                            problem "$piece: the flake's $system passthru.native gives no runner name or no list of run-time packages: $natives"
+                            continue
+                          fi
+                          entries=$(jq -c --argjson natives "$natives" 'map(if $natives[.target] then .runner = $natives[.target].runner else . end)' <<< "$entries")
+                          starts=$(jq -c --argjson natives "$natives" --argjson entries "$entries" '
+                            . + [$entries[] | select($natives[.target]) | {target, runner, runtime: ($natives[.target].runtime | join(" "))}]
+                          ' <<< "$starts")
+                        fi
                         targets=$(jq -c --argjson entries "$entries" '. + $entries' <<< "$targets")
                       done <<< "$runners"
 
@@ -422,7 +443,8 @@ jobs:
                       done <<< "$twice"
                     fi
 
-                    planned=$(jq -c --argjson i "$index" --argjson targets "$targets" '.[$i].targets = $targets' <<< "$planned")
+                    planned=$(jq -c --argjson i "$index" --argjson targets "$targets" --argjson starts "$starts" \
+                      '.[$i].targets = $targets | .[$i].starts = $starts' <<< "$planned")
                   }
 
                   sha='^[0-9a-f]{40}([0-9a-f]{24})?$'
@@ -497,6 +519,7 @@ jobs:
             kind: ${{ matrix.kind }}
             package: ${{ matrix.package }}
             targets: ${{ toJSON(matrix.targets) }}
+            starts: ${{ toJSON(matrix.starts) }}
             target_sha: ${{ inputs.target_sha }}
             nix_cache: ${{ inputs.nix_cache }}
             nix_cache_public_key: ${{ inputs.nix_cache_public_key }}

@@ -2,6 +2,7 @@
 # it, and refuse it naming each file that would not run without Nix.
 #
 #   inspect <target> <prefix> <piece> <kind>
+#   inspect linux-x86_64 <prefix> <piece> desktop <glibc> <needed>
 #
 # target  linux-x86_64, windows-x86_64, darwin-aarch64 or darwin-x86_64
 # prefix  the directory to pack (a link to it is followed)
@@ -9,6 +10,9 @@
 #         on Windows)
 # kind    the piece's kind: cli, backend, web, library, flake, unknown or
 #         desktop. Every kind but desktop is judged by the rules below.
+# glibc   a Linux desktop app's glibc floor, as 2.35 (`passthru.native.glibc`)
+# needed  the shared libraries its binary may name, separated by spaces
+#         (`passthru.native.needed`)
 #
 # By `file`'s reading, each regular file is:
 #   ELF     linux-x86_64 only: x86-64, no program interpreter, and no
@@ -23,8 +27,11 @@
 #           #! line: a Rust binary embeds the paths of its vendored sources.
 # The prefix holds regular files and directories only.
 #
-# A desktop app is released for darwin-aarch64 alone, as a sealed bundle in
-# place of bin/<piece>. The prefix holds exactly one entry, <Title>.app, a
+# A desktop app is released for darwin-aarch64, as a sealed bundle in place
+# of bin/<piece>, and for linux-x86_64, as an install prefix around a binary
+# built outside Nix.
+#
+# On darwin-aarch64 the prefix holds exactly one entry, <Title>.app, a
 # directory, whose:
 #   Contents/Info.plist  holds every key forge writes: CFBundleExecutable
 #           (the piece), CFBundleIdentifier (letters, digits and - in two or
@@ -45,13 +52,34 @@
 # every nested code's signature with the bundle's seal. Other files are
 # judged as above.
 #
+# On linux-x86_64 the prefix holds bin/<piece>, its launcher entry
+# share/applications/<piece>.desktop and its icon
+# share/icons/hicolor/512x512/apps/<piece>.png. bin/<piece> is dynamic,
+# linked against the build runner's glibc: an x86-64 position-independent
+# executable whose interpreter is /lib64/ld-linux-x86-64.so.2, with no
+# RUNPATH or RPATH, no /nix/store anywhere in it, no GLIBC_ symbol version
+# above <glibc>, and every NEEDED library in <needed>. Every other file,
+# ELF files included, is judged as above.
+#
 # Exits 0 when the prefix passes, 1 listing every problem when it does not,
 # and 2 on bad arguments.
 
-if [ $# -ne 4 ]; then
+usage() {
   echo "usage: ${0##*/} <target> <prefix> <piece> <kind>" >&2
+  echo "       ${0##*/} linux-x86_64 <prefix> <piece> desktop <glibc> <needed>" >&2
   exit 2
+}
+# A Linux desktop app's glibc floor and allowed NEEDED libraries, the
+# latter as " <library> <library> … ".
+floor=""
+allowed=()
+if [ $# -eq 6 ] && [ "$1" = linux-x86_64 ] && [ "$4" = desktop ]; then
+  floor=$5
+  read -r -a allowed <<< "$6"
+elif [ $# -ne 4 ] || { [ "$1" = linux-x86_64 ] && [ "$4" = desktop ]; }; then
+  usage
 fi
+needed=" ${allowed[*]} "
 target=$1
 prefix=$2
 piece=$3
@@ -72,11 +100,17 @@ esac
 case "$kind" in
   cli | backend | web | library | flake | unknown) ;;
   desktop)
-    [ "$target" = darwin-aarch64 ] \
-      || refuse "forge releases a desktop app for darwin-aarch64 only, not $target"
+    case "$target" in
+      darwin-aarch64 | linux-x86_64) ;;
+      *) refuse "forge releases a desktop app for darwin-aarch64 and linux-x86_64 only, not $target" ;;
+    esac
     ;;
   *) refuse "'$kind' is not a kind forge knows" ;;
 esac
+if [ "$kind" = desktop ] && [ "$target" = linux-x86_64 ]; then
+  [[ $floor =~ ^[0-9]+\.[0-9]+$ ]] || refuse "'$floor' is not a glibc version such as 2.35"
+  [ ${#allowed[@]} -gt 0 ] || refuse "the list of libraries the binary may need is empty"
+fi
 [ -d "$prefix" ] || refuse "$prefix is not a directory"
 
 # Every path below is relative to the prefix, so no tool's output names the
@@ -233,13 +267,20 @@ bundle() {
 }
 
 # The layout.
-if [ "$kind" = desktop ]; then
+if [ "$kind" = desktop ] && [ "$target" = darwin-aarch64 ]; then
   bundle
 else
   binary=bin/$piece
   [ "$target" = windows-x86_64 ] && binary=bin/$piece.exe
   if [ -L "$binary" ] || [ ! -f "$binary" ]; then
     problem "$binary" "is missing; the prefix must hold the piece's binary"
+  fi
+  if [ "$kind" = desktop ]; then
+    for path in "share/applications/$piece.desktop" "share/icons/hicolor/512x512/apps/$piece.png"; do
+      if [ -L "$path" ] || [ ! -f "$path" ]; then
+        problem "$path" "is missing; a desktop app's prefix holds its launcher entry and its icon"
+      fi
+    done
   fi
 fi
 while IFS= read -r -d '' path; do
@@ -253,6 +294,10 @@ elf() {
   local path=$1 header programs dynamic interpreter stored
   if [ "$target" != linux-x86_64 ]; then
     problem "$path" "is an ELF file; only the linux-x86_64 archive may hold one"
+    return
+  fi
+  if [ "$kind" = desktop ] && [ "$path" = "bin/$piece" ]; then
+    linked "$path"
     return
   fi
   if ! header=$(readelf -hW -- "$path" 2>&1) \
@@ -274,6 +319,59 @@ elf() {
     while IFS= read -r line; do
       problem "$path" "refers to /nix/store: $(awk '{ $1 = $1; print }' <<< "$line")"
     done <<< "$stored"
+  fi
+}
+
+# A Linux desktop app's own binary, built on the release runner against its
+# glibc and the window libraries: dynamic, but loading nothing from Nix and
+# nothing newer than the floor.
+linked() {
+  local path=$1 header programs dynamic versions interpreter="" line library highest stored count
+  if ! header=$(readelf -hW -- "$path" 2>&1) \
+    || ! programs=$(readelf -lW -- "$path" 2>&1) \
+    || ! dynamic=$(readelf -dW -- "$path" 2>&1) \
+    || ! versions=$(readelf -VW -- "$path" 2>&1); then
+    problem "$path" "readelf cannot read it"
+    return
+  fi
+  if ! grep -q 'Machine:.*X86-64' <<< "$header"; then
+    problem "$path" "is not an x86-64 ELF file ($(grep 'Machine:' <<< "$header" | awk '{ $1 = ""; print substr($0, 2) }'))"
+  fi
+  line=$(grep 'program interpreter' <<< "$programs" || true)
+  if [ -n "$line" ]; then
+    interpreter=$(awk '{ print $NF }' <<< "$line" | tr -d ']')
+  fi
+  # A position-independent executable is ELF type DYN with an interpreter.
+  if ! grep -q 'Type:[[:space:]]*DYN' <<< "$header"; then
+    problem "$path" "is not a position-independent executable ($(grep 'Type:' <<< "$header" | awk '{ $1 = ""; print substr($0, 2) }'))"
+  fi
+  if [ -z "$interpreter" ]; then
+    problem "$path" "has no program interpreter; a desktop app's binary is dynamic, loaded by /lib64/ld-linux-x86-64.so.2"
+  elif [ "$interpreter" != /lib64/ld-linux-x86-64.so.2 ]; then
+    problem "$path" "has the program interpreter $interpreter, not /lib64/ld-linux-x86-64.so.2"
+  fi
+  while IFS= read -r line; do
+    problem "$path" "has a run path ($(awk '{ print $2 }' <<< "$line" | tr -d '()') $(awk -F'[][]' '{ print $2 }' <<< "$line")); its libraries come from the system's own"
+  done < <(grep -E '\((RUNPATH|RPATH)\)' <<< "$dynamic" || true)
+  while IFS= read -r library; do
+    [ -n "$library" ] || continue
+    case "$needed" in
+      *" $library "*) ;;
+      *) problem "$path" "needs $library, which is not one of the libraries it may need:${needed% }" ;;
+    esac
+  done < <(awk -F'[][]' '/\(NEEDED\)/ { print $2 }' <<< "$dynamic")
+  # The newest glibc symbol version it asks for, from the version needs.
+  highest=$(awk '/^Version needs section/ { needs = 1; next } /^Version (definition|symbols) section/ { needs = 0 } needs { for (i = 1; i <= NF; i++) if ($i ~ /^GLIBC_[0-9]+(\.[0-9]+)+$/) print substr($i, 7) }' <<< "$versions" | sort -V | tail -n 1)
+  if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$floor" "$highest" | sort -V | tail -n 1)" != "$floor" ]; then
+    problem "$path" "needs GLIBC_$highest, newer than the glibc floor $floor"
+  fi
+  # Anywhere in the file: a panic location or an embedded path into the
+  # store fails on every machine without it. The interpreter, named above,
+  # aside.
+  stored=$(strings -a -- "$path" | grep -F /nix/store | grep -vxF -- "${interpreter:-/}" || true)
+  if [ -n "$stored" ]; then
+    count=$(wc -l <<< "$stored")
+    problem "$path" "names /nix/store in $((count)) string(s), the first: $(head -n 1 <<< "$stored")"
   fi
 }
 

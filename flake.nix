@@ -918,9 +918,14 @@
                         native = builtins.removeAttrs app.release.targets.linux-x86_64.native [
                           "toolchain"
                           "vendor"
+                          "rustflags"
                         ];
                         toolchain = app.release.targets.linux-x86_64.native.toolchain.drvPath == on.buildToolchain.drvPath;
                         vendor = builtins.isString app.release.targets.linux-x86_64.native.vendor.drvPath;
+                        # The vendored crates' store path is remapped away.
+                        rustflags =
+                          app.release.targets.linux-x86_64.native.rustflags
+                          == "-C linker-features=-lld --remap-path-prefix=${app.release.targets.linux-x86_64.native.vendor}=/cargo/vendor";
                         runPath = pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "patchelf --add-rpath ${pkgs.lib.escapeShellArg on.window.runEnvironment.LD_LIBRARY_PATH} \"$out/bin/app\"") binary.postFixup;
                         packageBinary = app.package.binary.drvPath == binary.drvPath;
                       }
@@ -928,7 +933,7 @@
                         native = {
                           crate = "app";
                           triple = "x86_64-unknown-linux-gnu";
-                          rustflags = "-C linker-features=-lld";
+                          runner = "ubuntu-22.04";
                           glibc = "2.35";
                           packages = [
                             "libxkbcommon-dev"
@@ -957,6 +962,7 @@
                         };
                         toolchain = true;
                         vendor = true;
+                        rustflags = true;
                         runPath = true;
                         packageBinary = true;
                       }
@@ -1343,8 +1349,8 @@
             # store library, Mach-O code in `Contents/libexec/`, a second file
             # in `MacOS/`, a seal broken after sealing, code needing a newer
             # macOS than the plist's minimum). The CLI's prefix still passes
-            # under the CLI's rules, and a desktop app is refused off
-            # `darwin-aarch64`. `codesign` and `plutil` are macOS's own, as on
+            # under the CLI's rules, and a desktop app is refused for
+            # `windows-x86_64`. `codesign` and `plutil` are macOS's own, as on
             # the release runner, so a sandboxed builder must be relaxed.
             release-inspect-desktop =
               let
@@ -1435,9 +1441,9 @@
 
                   forge-release-inspect darwin-aarch64 ${desktopCli.release.targets.darwin-aarch64} cli cli
                   status=0
-                  forge-release-inspect linux-x86_64 good app desktop 2> linux.log || status=$?
-                  [ "$status" = 2 ] && grep -qxF 'app: forge releases a desktop app for darwin-aarch64 only, not linux-x86_64' linux.log \
-                    || { echo "a desktop app off darwin-aarch64 exited $status:" >&2; cat linux.log >&2; exit 1; }
+                  forge-release-inspect windows-x86_64 good app desktop 2> windows.log || status=$?
+                  [ "$status" = 2 ] && grep -qxF 'app: forge releases a desktop app for darwin-aarch64 and linux-x86_64 only, not windows-x86_64' windows.log \
+                    || { echo "a desktop app for windows-x86_64 exited $status:" >&2; cat windows.log >&2; exit 1; }
                   touch $out
                 '';
           }
@@ -1458,6 +1464,124 @@
                   [ -f share/applications/app.desktop ] || { echo "no launcher entry" >&2; exit 1; }
                   [ -f share/icons/hicolor/512x512/apps/app.png ] || { echo "no icon" >&2; exit 1; }
                   [ -x libexec/app/helper ] || { echo "libexec/app/helper is not executable" >&2; exit 1; }
+                  touch $out
+                '';
+
+            # The Linux release target as the release job finishes it: the
+            # skeleton copied and made writable, then the binary placed at
+            # `bin/app`, which gives the documented layout. The binary stands
+            # in for the one the job builds outside Nix: the app's Nix build
+            # linked with an empty run path (removing a full one leaves its
+            # text in the binary), its empty `RUNPATH` entry removed, given
+            # the system's interpreter. The inspector
+            # passes it with the target's glibc floor and `NEEDED` list, and
+            # each fault fails it with its own one problem: the store's
+            # interpreter, a run path, a `GLIBC_2.38` reference, an unlisted
+            # `NEEDED` library, a store path left in the binary, a missing
+            # icon, and a dynamic executable elsewhere in the prefix (every
+            # other ELF file stays static). The Linux arguments are required.
+            release-inspect-linux-desktop =
+              let
+                skeleton = desktopApp.release.targets.linux-x86_64;
+                inherit (skeleton) native;
+                standIn = desktopApp.package.binary.overrideAttrs {
+                  postFixup = "";
+                  NIX_DONT_SET_RPATH = "1";
+                };
+              in
+              pkgs.runCommandCC "release-inspect-linux-desktop"
+                {
+                  nativeBuildInputs = [
+                    (lib.release.inspect { inherit pkgs; })
+                    pkgs.patchelf
+                  ];
+                  # The GLIBC_2.38 fault is compiled without fortification,
+                  # which would swap in a checked variant.
+                  hardeningDisable = [ "fortify" ];
+                }
+                ''
+                  needed=${pkgs.lib.escapeShellArg (builtins.concatStringsSep " " native.needed)}
+                  inspect() {
+                    forge-release-inspect linux-x86_64 "$1" app desktop ${native.glibc} "$needed"
+                  }
+                  # The release job's merge: a writable copy of the skeleton,
+                  # with `$2` placed at `bin/app`.
+                  merge() {
+                    mkdir "$1"
+                    cp -R ${skeleton}/. "$1"/
+                    chmod -R u+w "$1"
+                    [ ! -e "$1/bin/app" ] || { echo "the skeleton holds bin/app" >&2; exit 1; }
+                    mkdir -p "$1/bin"
+                    cp "$2" "$1/bin/app"
+                  }
+                  # The prefix `$1` fails with the rest of the arguments as
+                  # its problems.
+                  refused() {
+                    local name=$1
+                    shift
+                    if inspect "$name" 2> "$name.log"; then
+                      echo "the $name prefix passed" >&2
+                      exit 1
+                    fi
+                    { echo "app: the linux-x86_64 prefix cannot be released:"; printf '  %s\n' "$@"; } > "$name.expected"
+                    diff "$name.expected" "$name.log" >&2 || { echo "the $name prefix failed otherwise" >&2; exit 1; }
+                  }
+
+                  cp ${standIn}/bin/app standin
+                  chmod u+w standin
+                  [ -z "$(patchelf --print-rpath standin)" ] || { echo "the stand-in has a run path" >&2; exit 1; }
+                  patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath standin
+
+                  merge good standin
+                  layout=$(cd good && find . | LC_ALL=C sort | tr '\n' ' ')
+                  expected=". ./bin ./bin/app ./libexec ./libexec/app ./libexec/app/helper ./share ./share/app ./share/app/data.txt ./share/app/link.txt ./share/applications ./share/applications/app.desktop ./share/icons ./share/icons/hicolor ./share/icons/hicolor/512x512 ./share/icons/hicolor/512x512/apps ./share/icons/hicolor/512x512/apps/app.png "
+                  [ "$layout" = "$expected" ] || { echo "the merged prefix holds: $layout" >&2; exit 1; }
+                  inspect good
+
+                  merge interpreter standin
+                  patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} interpreter/bin/app
+                  refused interpreter "bin/app: has the program interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker}, not /lib64/ld-linux-x86-64.so.2"
+
+                  merge runpath standin
+                  patchelf --set-rpath /opt/app/lib runpath/bin/app
+                  refused runpath "bin/app: has a run path (RUNPATH /opt/app/lib); its libraries come from the system's own"
+
+                  printf '#include <stdio.h>\n#include <string.h>\nint main(int argc, char **argv) { char copy[8]; strlcpy(copy, argv[0], sizeof copy); puts(copy); return argc - 1; }\n' > newer.c
+                  # Linked with no run path: stdenv's `-rpath $out/lib` (in
+                  # NIX_LDFLAGS) dropped, and none added for the libraries,
+                  # which the C wrapper reads salted with the target.
+                  salt=${builtins.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.config}
+                  (
+                    unset NIX_LDFLAGS "NIX_LDFLAGS_$salt"
+                    export "NIX_DONT_SET_RPATH_$salt=1"
+                    cc -O0 -o newer newer.c
+                  )
+                  [ -z "$(patchelf --print-rpath newer)" ] || { echo "the GLIBC_2.38 fault has a run path: $(patchelf --print-rpath newer)" >&2; exit 1; }
+                  patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath newer
+                  merge glibc newer
+                  refused glibc "bin/app: needs GLIBC_2.38, newer than the glibc floor ${native.glibc}"
+
+                  merge unlisted standin
+                  patchelf --add-needed libz.so.1 unlisted/bin/app
+                  refused unlisted "bin/app: needs libz.so.1, which is not one of the libraries it may need: $needed"
+
+                  merge stored standin
+                  leaked=/nix/store/00000000000000000000000000000000-vendor-cargo-deps/arrayvec-0.7.6/src/arrayvec.rs
+                  printf '\0%s\0' "$leaked" >> stored/bin/app
+                  refused stored "bin/app: names /nix/store in 1 string(s), the first: $leaked"
+
+                  merge icon standin
+                  rm icon/share/icons/hicolor/512x512/apps/app.png
+                  refused icon "share/icons/hicolor/512x512/apps/app.png: is missing; a desktop app's prefix holds its launcher entry and its icon"
+
+                  merge helper standin
+                  cp standin helper/libexec/app/tool
+                  refused helper "libexec/app/tool: has a program interpreter (/lib64/ld-linux-x86-64.so.2); a Linux executable must be static"
+
+                  status=0
+                  forge-release-inspect linux-x86_64 good app desktop 2> arguments.log || status=$?
+                  [ "$status" = 2 ] && grep -qF 'usage:' arguments.log \
+                    || { echo "a Linux desktop app without its floor and libraries exited $status:" >&2; cat arguments.log >&2; exit 1; }
                   touch $out
                 '';
           };
