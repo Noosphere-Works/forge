@@ -104,6 +104,17 @@ let
   # value.
   isDesktop = manifest: (manifest.toml.package.metadata.np or { }) ? desktop;
 
+  # A desktop app's engine, from `engine` in its
+  # `[package.metadata.np.desktop]` table: `"bevy"`, or `"gpui"` for
+  # anything else, an absent key included (np's doctor reports an unknown
+  # value).
+  engineOf =
+    toml:
+    let
+      declaration = toml.package.metadata.np.desktop or null;
+    in
+    if builtins.isAttrs declaration && (declaration.engine or "gpui") == "bevy" then "bevy" else "gpui";
+
   # The release targets of a piece, from `offered` (what this build system
   # builds, by target name): the `targets` argument, else the manifest's
   # `[package.metadata.np] targets`, else every one offered. Each name must
@@ -279,16 +290,21 @@ in
     }:
     let
       fenixPkgs = inputs.fenix.packages.${system};
-      toolchain = fenixPkgs.combine [
-        (fenixPkgs.stable.withComponents [
-          "cargo"
-          "clippy"
-          "rust-analyzer"
-          "rust-src"
-          "rustc"
-        ])
-        fenixPkgs.complete.rustfmt
-      ];
+      # With a Bevy app in the workspace, the dev toolchain also carries the
+      # `wasm32-unknown-unknown` std its web build compiles against.
+      toolchain = fenixPkgs.combine (
+        [
+          (fenixPkgs.stable.withComponents [
+            "cargo"
+            "clippy"
+            "rust-analyzer"
+            "rust-src"
+            "rustc"
+          ])
+          fenixPkgs.complete.rustfmt
+        ]
+        ++ pkgs.lib.optional (bevyMembers != [ ]) fenixPkgs.targets."wasm32-unknown-unknown".stable.rust-std
+      );
       # What a build needs and nothing else: these components are the ones
       # nix-community.cachix.org serves prebuilt for fenix's own nixpkgs, so a
       # runner fetches them instead of assembling them. The dev shell's
@@ -393,8 +409,13 @@ in
       # The desktop apps, by package name: the members whose manifest has
       # `[package.metadata.np.desktop]`, the key np detects the kind by. Its
       # presence decides, whatever its value.
-      desktopMembers = map (toml: toml.package.name) (
-        builtins.filter (toml: (toml.package.metadata.np or { }) ? desktop) memberManifests
+      desktopManifests = builtins.filter (
+        toml: (toml.package.metadata.np or { }) ? desktop
+      ) memberManifests;
+      desktopMembers = map (toml: toml.package.name) desktopManifests;
+      # The desktop apps whose engine is Bevy.
+      bevyMembers = map (toml: toml.package.name) (
+        builtins.filter (toml: engineOf toml == "bevy") desktopManifests
       );
       # The arguments of the shared, workspace-wide builds. They leave every
       # desktop app out (`--workspace` and an `--exclude` for each), so no
@@ -413,38 +434,141 @@ in
               + pkgs.lib.concatMapStrings (member: " --exclude ${pkgs.lib.escapeShellArg member}") desktopMembers;
           };
       cargoArtifacts = dependenciesOf craneLib sharedArgs;
-      # What a desktop app's window needs, on each system it builds on. On
-      # macOS nixpkgs' default SDK links the toolkit and the default linker
-      # suffices, so nothing is added. On Linux the build finds the window
-      # libraries through pkg-config, and a window process opens Wayland,
-      # the Vulkan loader and libglvnd by name; the loader reads only
+      # What a desktop app's window needs, by engine, on each system it
+      # builds on: the build's inputs, and the libraries a window process
+      # opens by name, which `runEnvironment` puts on its library path. On
+      # macOS nixpkgs' default SDK links either toolkit and the default
+      # linker suffices, so nothing is added. On Linux the build finds the
+      # window libraries through pkg-config; a gpui window opens Wayland,
+      # the Vulkan loader and libglvnd by name, a Bevy window Bevy's own
+      # list (its Nix instructions: the Vulkan loader, X11, xkbcommon,
+      # Wayland and ALSA with its plugins), and the loader reads only
       # nixpkgs' Mesa drivers and NixOS's system drivers, never a host's.
-      windowInputs =
-        {
-          aarch64-darwin = {
+      windowPlatform =
+        let
+          none = {
             nativeBuildInputs = [ ];
             buildInputs = [ ];
-            runEnvironment = { };
+            libraries = [ ];
+          };
+        in
+        {
+          aarch64-darwin = {
+            engines = {
+              gpui = none;
+              bevy = none;
+            };
+            runEnvironment = _libraries: { };
           };
           x86_64-linux = {
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [
-              pkgs.libxkbcommon
-              pkgs.libxcb
-              pkgs.fontconfig
-            ];
-            runEnvironment = {
-              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-                pkgs.wayland
-                pkgs.vulkan-loader
-                pkgs.libglvnd
-              ];
+            engines = {
+              gpui = {
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                buildInputs = [
+                  pkgs.libxkbcommon
+                  pkgs.libxcb
+                  pkgs.fontconfig
+                ];
+                libraries = [
+                  pkgs.wayland
+                  pkgs.vulkan-loader
+                  pkgs.libglvnd
+                ];
+              };
+              bevy = {
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                buildInputs = [
+                  pkgs.alsa-lib
+                  pkgs.udev
+                  pkgs.wayland
+                  pkgs.libxkbcommon
+                ];
+                libraries = [
+                  pkgs.vulkan-loader
+                  pkgs.libx11
+                  pkgs.libxcursor
+                  pkgs.libxi
+                  pkgs.libxrandr
+                  pkgs.libxkbcommon
+                  pkgs.wayland
+                  pkgs.alsa-lib-with-plugins
+                ];
+              };
+            };
+            runEnvironment = libraries: {
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libraries;
               VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d:/run/opengl-driver/share/vulkan/icd.d";
             };
           };
         }
         .${system}
-          or (throw "forge rust.workspace: a desktop app builds on aarch64-darwin and x86_64-linux, so `window.devInputs` and `window.runEnvironment` have nothing for ${system}");
+          or (throw "forge rust.workspace: a desktop app builds on aarch64-darwin and x86_64-linux, so `window.devInputs`, `window.runEnvironment` and `window.engines` have nothing for ${system}");
+      # What the windows of `engines` need together: each list the union of
+      # theirs in order, each entry once.
+      windowInputs =
+        engines:
+        let
+          sets = map (engine: windowPlatform.engines.${engine}) engines;
+          union = name: pkgs.lib.unique (builtins.concatMap (set: set.${name}) sets);
+        in
+        {
+          nativeBuildInputs = union "nativeBuildInputs";
+          buildInputs = union "buildInputs";
+          runEnvironment = windowPlatform.runEnvironment (union "libraries");
+        };
+      # The dev shell carries the engines present: Bevy's set when there is
+      # a Bevy app, gpui's when there is another desktop app or no Bevy app.
+      # So a workspace without a Bevy app carries gpui's set alone, as it
+      # did before engines, and a Bevy-only workspace no gpui library.
+      carriedWindow = windowInputs (
+        pkgs.lib.optional (
+          builtins.length desktopMembers > builtins.length bevyMembers || bevyMembers == [ ]
+        ) "gpui"
+        ++ pkgs.lib.optional (bevyMembers != [ ]) "bevy"
+      );
+      # The `wasm-bindgen` CLI a Bevy app's web build runs: the version the
+      # workspace's `Cargo.lock` locks, from the project's own nixpkgs
+      # (`wasm-bindgen-cli_<major>_<minor>_<patch>`), since the CLI must
+      # equal the crate exactly. When it cannot be had, a stand-in of the
+      # same name that prints why and exits 1, so the dev shell still
+      # evaluates and only the web build fails.
+      wasmBindgen =
+        let
+          lockPath = root + "/Cargo.lock";
+          locked =
+            if builtins.pathExists lockPath then
+              pkgs.lib.unique (
+                map (package: package.version) (
+                  builtins.filter (package: (package.name or null) == "wasm-bindgen") (
+                    (builtins.fromTOML (builtins.readFile lockPath)).package or [ ]
+                  )
+                )
+              )
+            else
+              null;
+          # A nixpkgs attribute that exists and evaluates: a removed
+          # version can remain as an alias that throws.
+          packaged = name: pkgs ? ${name} && (builtins.tryEval pkgs.${name}).success;
+          attribute = version: "wasm-bindgen-cli_" + builtins.replaceStrings [ "." ] [ "_" ] version;
+          newest = pkgs.lib.optionalString (packaged "wasm-bindgen-cli") " (its newest is ${pkgs.wasm-bindgen-cli.version})";
+          standIn =
+            message:
+            pkgs.writeShellScriptBin "wasm-bindgen" ''
+              printf '%s\n' ${pkgs.lib.escapeShellArg message} >&2
+              exit 1
+            '';
+          version = builtins.head locked;
+        in
+        if locked == null then
+          standIn "Cargo.lock does not exist yet, so forge cannot tell which wasm-bindgen the web build needs: build once to write it, then re-enter the dev shell."
+        else if locked == [ ] then
+          standIn "Cargo.lock locks no wasm-bindgen, so forge cannot tell which wasm-bindgen CLI the web build needs: the web build of a Bevy app needs the wasm-bindgen crate, which Bevy brings for wasm32-unknown-unknown. Check that Cargo.lock is the workspace's current one, then re-enter the dev shell."
+        else if builtins.length locked > 1 then
+          standIn "Cargo.lock locks several wasm-bindgen versions (${builtins.concatStringsSep ", " locked}), so forge cannot tell which CLI the web build needs, and the CLI must equal the crate exactly. Bring the lock to one version (`cargo tree --invert wasm-bindgen` shows what pulls in each), then re-enter the dev shell."
+        else if packaged (attribute version) then
+          pkgs.${attribute version}
+        else
+          standIn "wasm-bindgen ${version} is what Cargo.lock locks, and this project's nixpkgs does not package that version${newest}. The web build needs the CLI to equal the crate exactly. Update nixpkgs to one that packages ${version} (`np nix flake update nixpkgs`), or move Cargo.lock to a packaged version.";
       # The cross targets import the nixpkgs `pkgs` comes from, as np's
       # fragments import the project's `nixpkgs` input.
       windowsPkgs = import pkgs.path {
@@ -539,10 +663,17 @@ in
         # A shell used only to carry the inputs: never entered or built.
         devInputs = pkgs.mkShell {
           name = "window-inputs";
-          inherit (windowInputs) nativeBuildInputs buildInputs;
+          inherit (carriedWindow) nativeBuildInputs buildInputs;
         };
-        inherit (windowInputs) runEnvironment;
+        inherit (carriedWindow) runEnvironment;
+        # Each engine's own set, whatever the workspace holds: `rust.desktop`
+        # builds a gpui app with gpui's alone.
+        engines = {
+          gpui = windowInputs [ "gpui" ];
+          bevy = windowInputs [ "bevy" ];
+        };
       };
+      inherit wasmBindgen;
     };
 
   # A command-line crate: its build, and the portable binaries it ships
@@ -867,9 +998,11 @@ in
 
       # The build: `--locked --package <crate>` on dependencies of its own
       # (the workspace's shared ones leave the desktop apps out), with what
-      # the window needs on this system.
+      # a gpui window needs on this system: gpui's set alone, never the dev
+      # shell's union, so a Bevy app beside it changes nothing here.
+      gpuiWindow = window.engines.gpui;
       windowArgs = {
-        inherit (window.devInputs) nativeBuildInputs buildInputs;
+        inherit (gpuiWindow) nativeBuildInputs buildInputs;
       };
       buildArgs =
         args
@@ -899,7 +1032,7 @@ in
         buildArgs
         // {
           postFixup = ''
-            patchelf --add-rpath ${lib.escapeShellArg window.runEnvironment.LD_LIBRARY_PATH} "$out/bin/${crate}"
+            patchelf --add-rpath ${lib.escapeShellArg gpuiWindow.runEnvironment.LD_LIBRARY_PATH} "$out/bin/${crate}"
           '';
         }
       );
@@ -1230,6 +1363,10 @@ in
     # np and forge disagree on its kind.
     if !isDesktop manifest then
       throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a desktop app: give it that key, or build it with the recipe for its kind, as np does"
+    # A Bevy app has no build or release in forge yet, and np binds no
+    # `rust.desktop` for one.
+    else if engineOf manifest.toml == "bevy" then
+      throw "${recipe}: ${key} sets `engine = \"bevy\"`, so ${crate} is a Bevy app: forge does not build or release a Bevy app yet, and np binds no `rust.desktop` for one"
     else
       {
         package = builtins.seq checked (

@@ -99,17 +99,28 @@ Every recipe builds with the `pkgs` you pass, for the `system` you pass. forge b
 
 `lib.rust.workspace { pkgs, system, root, crateDir ? "crate" }` is the Cargo workspace at `root`:
 
-- `toolchain`: fenix's stable `cargo`, `clippy`, `rust-analyzer`, `rust-src` and `rustc`, with nightly `rustfmt`. Put it in the dev shell.
+- `toolchain`: fenix's stable `cargo`, `clippy`, `rust-analyzer`, `rust-src` and `rustc`, with nightly `rustfmt`, and the `wasm32-unknown-unknown` std when the workspace has a Bevy app (below), for its web build. Put it in the dev shell.
 - `craneLib`: crane with fenix's stable `cargo`, `rustc` and `rust-std`, what a build needs.
 - `src`: `root` cleaned, keeping crane's Cargo sources and everything under `<crateDir>/<crate>/src/` and `<crateDir>/<crate>/tests/` (the templates and fixtures a crate embeds or reads).
 - `commonArgs`: `{ src; strictDeps = true; doCheck = false; }`. Packages build without running the tests; `np check` runs them.
 - `cargoArtifacts`: the workspace's dependencies, built once for every piece.
 - `defaultPackage`: the whole workspace, `craneLib.buildPackage`.
-- `window`: the desktop apps and what their windows need.
+- `window`: the desktop apps and what their windows need, by engine. A desktop app's engine is `engine` in its `[package.metadata.np.desktop]` table: `"bevy"` for a Bevy app, and gpui for anything else or no `engine` at all, as np reads it.
   - `members`: the package names of the members the root `Cargo.toml` lists under `[workspace] members` whose manifest has `[package.metadata.np.desktop]` (the key's presence decides, as it does for np). When there are any, `cargoArtifacts` and `defaultPackage` build `--locked --workspace` with an `--exclude <member>` for each, so no other piece compiles a window toolkit, and a root `default-members` no longer narrows them. Without any, they build the root's default members, as before. A member that depends on a desktop app still pulls it into those builds.
-  - `devInputs`: a `mkShell` that only carries inputs, for the dev shell's `inputsFrom`; never entered or built. On `aarch64-darwin` it adds nothing (nixpkgs' default SDK and linker build a window). On `x86_64-linux`: `nativeBuildInputs = [ pkg-config ]`, `buildInputs = [ libxkbcommon libxcb fontconfig ]`.
-  - `runEnvironment`: what a window process needs to start, for those processes alone, never the shell. `{ }` on `aarch64-darwin`. On `x86_64-linux`, `LD_LIBRARY_PATH` holds `wayland`, `vulkan-loader` and `libglvnd`, which the window opens by name, and `VK_DRIVER_FILES` is nixpkgs' Mesa `share/vulkan/icd.d` then `/run/opengl-driver/share/vulkan/icd.d`, so the Vulkan loader reads no host's drivers.
-  - On any other system, `devInputs` and `runEnvironment` stop evaluation; `members` is still read.
+  - The window sets, per engine and system. On `aarch64-darwin` both are empty: nixpkgs' default SDK and linker build either toolkit's window. On `x86_64-linux`:
+
+    | | gpui | Bevy |
+    | --- | --- | --- |
+    | `nativeBuildInputs` | `pkg-config` | `pkg-config` |
+    | `buildInputs` | `libxkbcommon libxcb fontconfig` | `alsa-lib udev wayland libxkbcommon` |
+    | `LD_LIBRARY_PATH` (the libraries the window opens by name) | `wayland vulkan-loader libglvnd` | `vulkan-loader libx11 libxcursor libxi libxrandr libxkbcommon wayland alsa-lib-with-plugins` |
+
+    Bevy's lists are Bevy's own Nix instructions. A Bevy app on Linux is unproven: nothing has yet built or started one from this set, so a missing library there is possible. With either engine `VK_DRIVER_FILES` is nixpkgs' Mesa `share/vulkan/icd.d` then `/run/opengl-driver/share/vulkan/icd.d`, so the Vulkan loader reads no host's drivers.
+  - `devInputs`: a `mkShell` that only carries inputs, for the dev shell's `inputsFrom`; never entered or built. It carries the engines present: Bevy's set when there is a Bevy app, gpui's when there is another desktop app or no Bevy app at all; with both, each list is the union, each entry once. So a workspace without a Bevy app carries gpui's set, and a Bevy-only one no gpui library.
+  - `runEnvironment`: what a window process needs to start, for those processes alone, never the shell: `{ }` on `aarch64-darwin`; on `x86_64-linux` `LD_LIBRARY_PATH` over the same engines' libraries, and `VK_DRIVER_FILES`.
+  - `engines.gpui` and `engines.bevy`: each engine's own `{ nativeBuildInputs, buildInputs, runEnvironment }`, whatever the workspace holds. `rust.desktop` builds with `engines.gpui`.
+  - On any other system, `devInputs`, `runEnvironment` and `engines` stop evaluation; `members` is still read.
+- `wasmBindgen`: the `wasm-bindgen` CLI a Bevy app's web build runs, for the dev shell's packages. It is the version the root's `Cargo.lock` locks for the `wasm-bindgen` crate, as `wasm-bindgen-cli_<major>_<minor>_<patch>` from the nixpkgs your `pkgs` comes from, since the CLI must equal the crate exactly. When that cannot be had, it is a stand-in named `wasm-bindgen` that prints why to stderr and exits 1, so the dev shell still evaluates and only the web build fails: nixpkgs does not package the locked version (the message names it, nixpkgs' newest `wasm-bindgen-cli`, and the fix: `np nix flake update nixpkgs`, or a lock at a packaged version); `Cargo.lock` does not exist yet; it locks no `wasm-bindgen`; or it locks several versions, which the message lists. It is evaluated only where the dev shell names it.
 - `windows`, `musl` and `appleX86`: `{ pkgs, toolchain, craneLib, commonArgs }` for `x86_64-pc-windows-gnu` (mingw, msvcrt), static `x86_64-unknown-linux-musl`, and `x86_64-apple-darwin` (same `pkgs` as the host, with that rust-std). The Windows and musl `pkgs` import the nixpkgs your `pkgs` comes from.
 - `pkgs`, `system`, `root`, `crateDir`, `fenixPkgs`: what the pieces below read.
 
@@ -151,7 +162,7 @@ Each piece builds `--locked --package <crate>` from the whole workspace with `ca
   | `complete-elvish` | `share/elvish/lib/<crate>.elv` |
 
   Without the key, nothing is generated. An empty list, an unknown or repeated kind, or a value that is not a list of strings stops evaluation. A kind whose run exits non-zero or prints nothing fails the build, naming every such kind. An argument the CLI gates with `#[cfg(target_os = …)]` shows in every target's files as the build system sees it.
-- `lib.rust.desktop { workspace, crate, targets ? null, files ? { } }` returns `{ package, release.targets }` for a desktop app: a crate whose manifest has `[package.metadata.np.desktop]`. A crate without that key stops evaluation naming it, as `rust.backend` and `rust.library` stop on a crate with it.
+- `lib.rust.desktop { workspace, crate, targets ? null, files ? { } }` returns `{ package, release.targets }` for a gpui desktop app: a crate whose manifest has `[package.metadata.np.desktop]`. A crate without that key stops evaluation naming it, as `rust.backend` and `rust.library` stop on a crate with it. A Bevy app (`engine = "bevy"`) stops evaluation too: forge does not build or release one yet, and np binds no `rust.desktop` for one.
   - The manifest:
 
     ```toml
@@ -161,7 +172,7 @@ Each piece builds `--locked --package <crate>` from the whole workspace with `ca
     ```
 
     The key must be a table. `title` is required everywhere; `identifier` is checked when present, and required on `aarch64-darwin` when the piece targets `darwin-aarch64`, since the bundle needs it; a Linux build needs none. `[package.metadata.np] generate` stops evaluation. `icon.png` beside the `Cargo.toml` is the app's icon, read from `root`, so a new icon rebuilds only what holds it.
-  - The build is `--locked --package <crate>` on dependencies of its own (`cargoArtifacts` leaves desktop apps out), with `window.devInputs`' inputs. On `aarch64-darwin` it is made portable as `lib.rust.portableDarwin` below, its `nativeBuildInputs` joined with the window's. On `x86_64-linux` it is linked in Nix, with `window.runEnvironment`'s `LD_LIBRARY_PATH` added to its run path for the libraries the window opens by name.
+  - The build is `--locked --package <crate>` on dependencies of its own (`cargoArtifacts` leaves desktop apps out), with `window.engines.gpui`'s inputs, never the dev shell's union, so a Bevy app beside it changes nothing in its build. On `aarch64-darwin` it is made portable as `lib.rust.portableDarwin` below, its `nativeBuildInputs` joined with the window's. On `x86_64-linux` it is linked in Nix, with `window.engines.gpui.runEnvironment`'s `LD_LIBRARY_PATH` added to its run path for the libraries the window opens by name.
   - `targets` and `[package.metadata.np] targets` select among `darwin-aarch64` and `linux-x86_64`, as for a CLI; any other name stops evaluation. Each is built on its own system alone, so `release.targets` holds this system's one target when the piece releases it, and nothing on another system.
   - `release.targets.darwin-aarch64` is `$out/<title>.app`, with `passthru.bundle = "<title>.app"` and the build as `passthru.binary`:
 
