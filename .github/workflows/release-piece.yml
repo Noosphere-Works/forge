@@ -274,10 +274,11 @@ jobs:
                   fi
                   unset NP_GIT_TOKEN
 
+                  # jq on Windows ends its lines with CR LF.
                   arguments=()
                   while IFS= read -r argument; do
                     arguments+=("$argument")
-                  done < <(jq -r '.[]' <<< "$CARGO_ARGS")
+                  done < <(jq -r '.[]' <<< "$CARGO_ARGS" | tr -d '\r')
                   RUSTFLAGS="$TARGET_RUSTFLAGS" cargo "+$RELEASE" build --locked --target "$TRIPLE" \
                     --package "$PIECE" ${arguments[@]+"${arguments[@]}"} \
                     || fail "$PIECE did not build for $TARGET"
@@ -687,7 +688,9 @@ jobs:
     start:
         name: start ${{ matrix.target }}
         needs: binary
-        if: fromJSON(inputs.starts)[0] != null
+        # `binary` waits for `windows`, which is skipped for most pieces, so the default
+        # condition (every job before succeeded) would skip this one too.
+        if: ${{ !cancelled() && needs.binary.result == 'success' && fromJSON(inputs.starts)[0] != null }}
         strategy:
             fail-fast: false
             matrix:
