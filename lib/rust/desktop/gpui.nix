@@ -126,7 +126,7 @@ let
     buildArgs
     // {
       postFixup = ''
-        patchelf --add-rpath ${lib.escapeShellArg gpuiWindow.runEnvironment.LD_LIBRARY_PATH} "$out/bin/${crate}"
+        patchelf --add-rpath ${lib.escapeShellArg gpuiWindow.runPath} "$out/bin/${crate}"
       '';
     }
   );

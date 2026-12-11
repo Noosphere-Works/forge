@@ -422,14 +422,23 @@ in
       cargoArtifacts = dependenciesOf craneLib sharedArgs;
       # What a desktop app's window needs, by engine, on each system it
       # builds on: the build's inputs, and the libraries a window process
-      # opens by name, which `runEnvironment` puts on its library path. On
-      # macOS nixpkgs' default SDK links either toolkit and the default
-      # linker suffices, so nothing is added. On Linux the build finds the
-      # window libraries through pkg-config; a gpui window opens Wayland,
-      # the Vulkan loader and libglvnd by name, a Bevy window Bevy's own
-      # list (its Nix instructions: the Vulkan loader, X11, xkbcommon,
-      # Wayland and ALSA with its plugins), and the loader reads only
-      # nixpkgs' Mesa drivers and NixOS's system drivers, never a host's.
+      # opens by name, whose directories are its run path. On macOS
+      # nixpkgs' default SDK links either toolkit and the default linker
+      # suffices, so nothing is added. On Linux the build finds the window
+      # libraries through pkg-config; a gpui window opens Wayland, the
+      # Vulkan loader and libglvnd by name, a Bevy window Bevy's own list
+      # (its Nix instructions: the Vulkan loader, X11, xkbcommon, Wayland
+      # and ALSA with its plugins), and the loader reads only nixpkgs' Mesa
+      # drivers and NixOS's system drivers, never a host's.
+      #
+      # The run path is linked into the binaries (DT_RUNPATH), as nixpkgs
+      # does for programs that `dlopen` their libraries, and never put on
+      # `LD_LIBRARY_PATH`: a library path is inherited by every child, so a
+      # host program a window process or a test starts (xauth, xdotool,
+      # aplay) would load these libraries, built against Nix's glibc, and
+      # fail. A `dlopen` by name searches the calling object's RUNPATH, and
+      # cargo links the same flags into the executable and into any dylib
+      # (`bevy/dynamic_linking`), so either finds them.
       windowPlatform =
         let
           none = {
@@ -445,6 +454,8 @@ in
               bevy = none;
             };
             runEnvironment = _libraries: { };
+            runPath = _libraries: "";
+            linkRunPath = _libraries: [ ];
           };
           x86_64-linux = {
             engines = {
@@ -481,10 +492,25 @@ in
                 ];
               };
             };
-            runEnvironment = libraries: {
-              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libraries;
+            runEnvironment = _libraries: {
               VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d:/run/opengl-driver/share/vulkan/icd.d";
             };
+            runPath = pkgs.lib.makeLibraryPath;
+            # A setup hook for the dev shell: every binary cargo links there
+            # for the host target, tests and dylibs included, gets the run
+            # path. `CARGO_TARGET_<triple>_RUSTFLAGS`, as nixpkgs'
+            # `libcosmicAppHook` sets for the same libraries, so a
+            # `wasm32-unknown-unknown` build is left alone and cargo relinks
+            # when the run path changes.
+            linkRunPath = libraries: [
+              (pkgs.makeSetupHook {
+                name = "window-run-path-hook";
+                substitutions = {
+                  cargoTarget = pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget;
+                  runPath = pkgs.lib.makeLibraryPath libraries;
+                };
+              } ./window-run-path.sh)
+            ];
           };
         }
         .${system}
@@ -501,6 +527,8 @@ in
           nativeBuildInputs = union "nativeBuildInputs";
           buildInputs = union "buildInputs";
           runEnvironment = windowPlatform.runEnvironment (union "libraries");
+          runPath = windowPlatform.runPath (union "libraries");
+          linkRunPath = windowPlatform.linkRunPath (union "libraries");
         };
       # The dev shell carries the engines present: Bevy's set when there is
       # a Bevy app, gpui's when there is another desktop app or no Bevy app.
@@ -664,17 +692,24 @@ in
       window = {
         members = desktopMembers;
         # A shell used only to carry the inputs: never entered or built.
+        # On Linux it also carries the hook that links the run path into
+        # what cargo builds there.
         devInputs = pkgs.mkShell {
           name = "window-inputs";
-          inherit (carriedWindow) nativeBuildInputs buildInputs;
+          nativeBuildInputs = carriedWindow.nativeBuildInputs ++ carriedWindow.linkRunPath;
+          inherit (carriedWindow) buildInputs;
         };
         inherit (carriedWindow) runEnvironment;
         # Each engine's own set, whatever the workspace holds: `rust.desktop`
         # builds a gpui app with gpui's alone.
-        engines = {
-          gpui = windowInputs [ "gpui" ];
-          bevy = windowInputs [ "bevy" ];
-        };
+        engines =
+          let
+            engine = name: removeAttrs (windowInputs [ name ]) [ "linkRunPath" ];
+          in
+          {
+            gpui = engine "gpui";
+            bevy = engine "bevy";
+          };
       };
       inherit wasmBindgen;
     };
