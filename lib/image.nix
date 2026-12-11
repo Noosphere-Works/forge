@@ -8,7 +8,7 @@
 #          `flake.packages.x86_64-linux.<name>`, so any attribute set of that
 #          shape will do.
 #   piece  the piece: a package of the flake for x86_64-linux
-#   kind   "rust-backend", "typescript-backend" or "web"
+#   kind   "rust-backend", "typescript-backend", "web" or "bevy-web"
 #   port   the port the piece listens on
 #   site   optional: the web package a backend serves from its own origin
 #          (`null` or "" for none)
@@ -73,17 +73,41 @@ let
     headers = { Cache-Control = "public, max-age=31536000, immutable" }
   '';
 
-  static = pkgs.dockerTools.streamLayeredImage {
-    name = piece;
-    config = {
-      Entrypoint = [
-        "${pkgs.static-web-server}/bin/static-web-server"
-        "--config-file"
-        "${serverConfig}"
-      ];
-      ExposedPorts."${portString}/tcp" = { };
+  # A Bevy app's package is its web build: `client` holds the page, the
+  # glue, the wasm and `assets/`, with brotli and gzip copies of the glue
+  # and the wasm. No page fallback, since Bevy's loader would parse the page
+  # as a missing asset; no immutable `assets/`, since asset names stay the
+  # same across releases. The precompressed copies are served to a browser
+  # that accepts them.
+  bevyConfig = pkgs.writeText "${piece}-static-web-server.toml" ''
+    [general]
+    host = "::"
+    port = ${portString}
+    root = "${package}/client"
+    health = true
+    compression = true
+    compression-static = true
+    cache-control-headers = false
+
+    [[advanced.headers]]
+    source = "**"
+    headers = { Cache-Control = "no-cache" }
+  '';
+
+  # static-web-server with `config`.
+  static =
+    config:
+    pkgs.dockerTools.streamLayeredImage {
+      name = piece;
+      config = {
+        Entrypoint = [
+          "${pkgs.static-web-server}/bin/static-web-server"
+          "--config-file"
+          "${config}"
+        ];
+        ExposedPorts."${portString}/tcp" = { };
+      };
     };
-  };
 in
 if kind == "rust-backend" then
   backend [ "${package}/bin/${piece}" ]
@@ -93,6 +117,8 @@ else if kind == "typescript-backend" then
     "${package}/index.js"
   ]
 else if kind == "web" then
-  static
+  static serverConfig
+else if kind == "bevy-web" then
+  static bevyConfig
 else
-  throw "kind must be rust-backend, typescript-backend or web, not ${kind}"
+  throw "kind must be rust-backend, typescript-backend, web or bevy-web, not ${kind}"

@@ -274,6 +274,305 @@ let
       throw "${where}: unknown release target ${builtins.concatStringsSep ", " unknown}; the targets are ${builtins.concatStringsSep ", " known}"
     else
       builtins.all (target: checkTarget target files.${target}) (builtins.attrNames files);
+
+  # A desktop app's `[package.metadata.np.desktop]` table, read for
+  # `recipe`: the key as messages name it, the table, and its `title` and
+  # `identifier`. Each value stops evaluation, naming the manifest, when it
+  # is read and wrong.
+  desktopDeclaration =
+    {
+      lib,
+      recipe,
+      manifest,
+    }:
+    let
+      metadata = manifest.toml.package.metadata.np;
+      key = "`[package.metadata.np.desktop]` in ${manifest.path}";
+      declaration =
+        if builtins.isAttrs metadata.desktop then
+          metadata.desktop
+        else
+          throw "${recipe}: ${key} must be a table holding `title` (and `identifier` for macOS), not a value";
+    in
+    {
+      inherit metadata key declaration;
+
+      # `title`: the bundle's and the launcher entry's name. 1 to 15
+      # characters (`CFBundleName`'s limit), none of `/ \ : * ? " < > |`
+      # (it names a folder) and no control character.
+      title =
+        let
+          value = declaration.title or null;
+          found = characters lib value;
+          count = builtins.length found;
+          forbidden = lib.stringToCharacters ''/\:*?"<>|'';
+          bad =
+            lib.unique (builtins.filter (character: builtins.elem character forbidden) found)
+            ++ lib.optional (builtins.any (
+              character: builtins.elem character (controlCharacters lib)
+            ) found) "a control character";
+          rule = "1 to 15 characters, none of / \\ : * ? \" < > | and no control character";
+        in
+        if !builtins.isString value then
+          throw "${recipe}: ${key} needs `title`, the app's name: ${rule}"
+        else if count < 1 || count > 15 then
+          throw "${recipe}: `title` in ${key} has ${toString count} characters; it must be ${rule}"
+        else if bad != [ ] then
+          throw "${recipe}: `title` in ${key} holds ${builtins.concatStringsSep ", " bad}; it must be ${rule}"
+        else
+          value;
+
+      # `identifier`: the macOS bundle identifier, a reverse-DNS name the
+      # owner chooses (letters, digits and `-` in two or more parts joined
+      # by `.`), or null when absent. Only a bundle needs one.
+      identifier =
+        let
+          value = declaration.identifier or null;
+        in
+        if value == null then
+          null
+        else if
+          builtins.isString value && builtins.match "[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+" value != null
+        then
+          value
+        else
+          throw "${recipe}: `identifier` in ${key} must be a reverse-DNS name: letters, digits and `-` in two or more parts joined by `.`, as org.example.app";
+    };
+
+  # What every desktop app ships around its binary, whatever its engine: the
+  # macOS bundle and the Linux install prefix, with the icon, the bundle's
+  # `Info.plist` and the launcher entry they hold. `title` and `identifier`
+  # come from `desktopDeclaration`.
+  desktopParts =
+    {
+      workspace,
+      recipe,
+      crate,
+      version,
+      title,
+      identifier,
+    }:
+    let
+      inherit (workspace) pkgs;
+      inherit (pkgs) lib;
+
+      # `icon.png` beside the crate's `Cargo.toml`, read from the workspace's
+      # root rather than its source, so a new icon rebuilds only what holds
+      # it.
+      iconPath = "${workspace.crateDir}/${crate}/icon.png";
+      icon =
+        if builtins.pathExists (workspace.root + "/${iconPath}") then
+          workspace.root + "/${iconPath}"
+        else
+          throw "${recipe}: ${crate} has no ${iconPath}, the app's icon";
+      # Exact squares, as PNG with an alpha channel and no time stamps.
+      resize = size: dest: ''
+        magick ${icon} -resize ${toString size}x${toString size}! -strip PNG32:${dest}
+      '';
+      icns = pkgs.runCommand "${crate}-icns" { nativeBuildInputs = [ pkgs.imagemagick ]; } (
+        lib.concatMapStrings (size: resize size "icon_${toString size}.png") iconSizes
+        + ''
+          ${pkgs.libicns}/bin/png2icns $out ${
+            lib.concatMapStringsSep " " (size: "icon_${toString size}.png") iconSizes
+          }
+        ''
+      );
+      iconSizes = [
+        16
+        32
+        128
+        256
+        512
+        1024
+      ];
+
+      app = "${title}.app";
+      plist = pkgs.writeText "${crate}-Info.plist" (
+        lib.generators.toPlist { escape = true; } {
+          CFBundleExecutable = crate;
+          CFBundleIdentifier = identifier;
+          CFBundleName = title;
+          CFBundleDisplayName = title;
+          CFBundleShortVersionString = version;
+          CFBundleVersion = version;
+          CFBundlePackageType = "APPL";
+          CFBundleIconFile = "AppIcon";
+          CFBundleInfoDictionaryVersion = "6.0";
+          LSMinimumSystemVersion = pkgs.stdenv.hostPlatform.darwinMinVersion;
+          NSHighResolutionCapable = true;
+        }
+      );
+
+      entry = pkgs.writeText "${crate}.desktop" ''
+        [Desktop Entry]
+        Type=Application
+        Name=${title}
+        Exec=${crate}
+        Icon=${crate}
+        StartupWMClass=${crate}
+        Terminal=false
+      '';
+      vendor = workspace.craneLib.vendorCargoDeps { inherit (workspace) src; };
+    in
+    {
+      inherit
+        icon
+        app
+        vendor
+        ;
+
+      # The bundle, `$out/<title>.app`: `Info.plist`, the app alone in
+      # `MacOS/`, its icon, then what `extra` adds under `$contents`, then
+      # `places` (`place` calls for declared files). codesign does not
+      # police where code lies, so every file is judged by its type: Mach-O
+      # code only at `MacOS/<crate>`, in `Helpers/` (where only flat Mach-O
+      # files go) or under `Frameworks/`. A `runCommand` has no fixup phase,
+      # so nothing is stripped or re-signed; copies dereference links, so the
+      # bundle holds none. The release job seals it.
+      bundle =
+        {
+          binary,
+          extra ? "",
+          places ? "",
+        }:
+        pkgs.runCommand "${crate}-${version}"
+          {
+            nativeBuildInputs = [ pkgs.file ];
+            passthru = {
+              inherit binary;
+              bundle = app;
+              inherit version;
+            };
+          }
+          (
+            ''
+              app="$out"/${lib.escapeShellArg app}
+              contents=$app/Contents
+            ''
+            + placeFunction {
+              inherit recipe;
+              target = "darwin-aarch64";
+              base = "$contents";
+            }
+            + ''
+              mkdir -p "$contents/MacOS" "$contents/Resources"
+              cp ${plist} "$contents/Info.plist"
+              cp ${binary}/bin/${crate} "$contents/MacOS/${crate}"
+              cp ${icns} "$contents/Resources/AppIcon.icns"
+              chmod -R u+w "$app"
+            ''
+            + extra
+            + places
+            + ''
+              find "$app" -type l > "$TMPDIR/links"
+              if [ -s "$TMPDIR/links" ]; then
+                echo "${recipe}: ${app} holds symlinks:" >&2
+                cat "$TMPDIR/links" >&2
+                exit 1
+              fi
+              : > "$TMPDIR/misplaced"
+              if [ -d "$contents/Helpers" ]; then
+                find "$contents/Helpers" -mindepth 1 -type d | while IFS= read -r path; do
+                  echo "  ''${path#"$contents/"}: Helpers/ is flat, holding helper tools alone" >> "$TMPDIR/misplaced"
+                done
+              fi
+              find "$app" -type f | LC_ALL=C sort | while IFS= read -r path; do
+                relative=''${path#"$contents/"}
+                case $(file -b "$path") in
+                  Mach-O*) code=yes ;;
+                  *) code= ;;
+                esac
+                case "$relative" in
+                  MacOS/${crate} | Frameworks/*) ;;
+                  Helpers/*/*) ;;
+                  Helpers/*)
+                    [ -n "$code" ] || echo "  $relative: Helpers/ holds helper tools, Mach-O code, and this is not" >> "$TMPDIR/misplaced"
+                    ;;
+                  *)
+                    [ -z "$code" ] || echo "  $relative: Mach-O code goes in Helpers/ (helper tools, flat) or under Frameworks/" >> "$TMPDIR/misplaced"
+                    ;;
+                esac
+              done
+              if [ -s "$TMPDIR/misplaced" ]; then
+                echo "${recipe}: ${app}'s Contents/ holds files where they do not belong:" >&2
+                cat "$TMPDIR/misplaced" >&2
+                exit 1
+              fi
+            ''
+          );
+
+      # The Linux install prefix: `bin/<crate>` when `binary` is a build, the
+      # launcher entry named for the crate (the window's `app_id`, so its
+      # name and `StartupWMClass` match the window), the icon, then
+      # `places`, then what `extra` adds under `$out`. As a release target it
+      # has no binary: the release binary is built outside Nix, on a runner
+      # whose glibc sets the floor, with what `native` gives (its
+      # `passthru.native`), and placed at `bin/<crate>`.
+      linuxPrefix =
+        {
+          binary,
+          native ? null,
+          extra ? "",
+          places ? "",
+        }:
+        pkgs.runCommand "${crate}-${version}"
+          {
+            nativeBuildInputs = [ pkgs.imagemagick ];
+            passthru = {
+              inherit version;
+            }
+            // (if binary == null then { inherit native; } else { inherit binary; });
+            meta.mainProgram = crate;
+          }
+          (
+            placeFunction {
+              inherit recipe;
+              target = "linux-x86_64";
+              base = "$out";
+            }
+            + ''
+              mkdir -p $out/share/applications $out/share/icons/hicolor/512x512/apps
+            ''
+            + lib.optionalString (binary != null) ''
+              mkdir -p $out/bin
+              cp ${binary}/bin/${crate} $out/bin/${crate}
+            ''
+            + ''
+              cp ${entry} $out/share/applications/${crate}.desktop
+            ''
+            + resize 512 "$out/share/icons/hicolor/512x512/apps/${crate}.png"
+            + ''
+              chmod -R u+w $out
+            ''
+            + places
+            + extra
+          );
+
+      # What the release job needs to build a Linux binary outside Nix,
+      # whatever the engine: the flake's toolchain, the vendored crates, the
+      # runner and its glibc. Each engine adds its cargo arguments and its
+      # packages.
+      linuxNative = {
+        inherit crate;
+        triple = "x86_64-unknown-linux-gnu";
+        # The build toolchain, without `rust-src`: with it, rustc
+        # maps std's `/rustc/<commit>/` paths back to the store,
+        # and panic locations would name it.
+        toolchain = workspace.buildToolchain;
+        # The crates the Nix build vendored, read `--offline`
+        # through `<vendor>/config.toml`.
+        inherit vendor;
+        # The linker is the runner's `cc`, not the toolchain's
+        # `ld.lld`, whose Nix wrapper adds a run path. The
+        # vendored crates' paths are remapped, so their panic
+        # locations name `/cargo/vendor/…`, not the store.
+        rustflags = "-C linker-features=-lld --remap-path-prefix=${vendor}=/cargo/vendor";
+        # The runner builds against its own glibc, which sets
+        # the floor: the two move together.
+        runner = "ubuntu-22.04";
+        glibc = "2.35";
+      };
+    };
 in
 {
   inherit portableDarwin;
@@ -551,12 +850,19 @@ in
           packaged = name: pkgs ? ${name} && (builtins.tryEval pkgs.${name}).success;
           attribute = version: "wasm-bindgen-cli_" + builtins.replaceStrings [ "." ] [ "_" ] version;
           newest = pkgs.lib.optionalString (packaged "wasm-bindgen-cli") " (its newest is ${pkgs.wasm-bindgen-cli.version})";
+          # Its message is also `passthru.refusal`, which `rust.bevy` gives
+          # as the release's refusal; passthru leaves the derivation as it was.
           standIn =
             message:
-            pkgs.writeShellScriptBin "wasm-bindgen" ''
+            (pkgs.writeShellScriptBin "wasm-bindgen" ''
               printf '%s\n' ${pkgs.lib.escapeShellArg message} >&2
               exit 1
-            '';
+            '').overrideAttrs
+              (previous: {
+                passthru = (previous.passthru or { }) // {
+                  refusal = message;
+                };
+              });
           version = builtins.head locked;
         in
         if locked == null then
@@ -592,6 +898,12 @@ in
       musl-toolchain = fenixPkgs.combine [
         (fenixPkgs.stable.withComponents buildComponents)
         fenixPkgs.targets."x86_64-unknown-linux-musl".stable.rust-std
+      ];
+      # A Bevy app's web build: the build toolchain with the
+      # `wasm32-unknown-unknown` std, and the same nixpkgs.
+      wasm-toolchain = fenixPkgs.combine [
+        (fenixPkgs.stable.withComponents buildComponents)
+        fenixPkgs.targets."wasm32-unknown-unknown".stable.rust-std
       ];
       # Same nixpkgs as the host: Apple Silicon cross-compiles to Intel Mac
       # with the rust-std target, not a second pkgs.
@@ -638,6 +950,10 @@ in
           strictDeps = true;
           doCheck = false;
         };
+      };
+      wasm = {
+        toolchain = wasm-toolchain;
+        craneLib = (inputs.crane.mkLib pkgs).overrideToolchain (_: wasm-toolchain);
       };
       appleX86 = {
         toolchain = appleX86-toolchain;
@@ -903,7 +1219,8 @@ in
   # binary, whose release build happens outside Nix. `targets` and `files`
   # mean what they mean for `cli`, over the targets a desktop app offers;
   # a `darwin-aarch64` path in `files` is relative to the bundle's
-  # `Contents/`. A crate without the key is refused.
+  # `Contents/`. A crate without the key is refused, as is a Bevy app,
+  # which `bevy` builds.
   desktop =
     {
       workspace,
@@ -923,53 +1240,24 @@ in
       manifest = crateManifest workspace crate;
       args = pieceArgs workspace crate manifest;
       inherit (args) version;
-      metadata = manifest.toml.package.metadata.np;
-      key = "`[package.metadata.np.desktop]` in ${manifest.path}";
-      declaration =
-        if builtins.isAttrs metadata.desktop then
-          metadata.desktop
-        else
-          throw "${recipe}: ${key} must be a table holding `title` (and `identifier` for macOS), not a value";
-
-      # `title`: the bundle's and the launcher entry's name. 1 to 15
-      # characters (`CFBundleName`'s limit), none of `/ \ : * ? " < > |`
-      # (it names a folder) and no control character.
-      title =
-        let
-          value = declaration.title or null;
-          found = characters lib value;
-          count = builtins.length found;
-          forbidden = lib.stringToCharacters ''/\:*?"<>|'';
-          bad =
-            lib.unique (builtins.filter (character: builtins.elem character forbidden) found)
-            ++ lib.optional (builtins.any (
-              character: builtins.elem character (controlCharacters lib)
-            ) found) "a control character";
-          rule = "1 to 15 characters, none of / \\ : * ? \" < > | and no control character";
-        in
-        if !builtins.isString value then
-          throw "${recipe}: ${key} needs `title`, the app's name: ${rule}"
-        else if count < 1 || count > 15 then
-          throw "${recipe}: `title` in ${key} has ${toString count} characters; it must be ${rule}"
-        else if bad != [ ] then
-          throw "${recipe}: `title` in ${key} holds ${builtins.concatStringsSep ", " bad}; it must be ${rule}"
-        else
-          value;
-      # `identifier`: the macOS bundle identifier, a reverse-DNS name the
-      # owner chooses (letters, digits and `-` in two or more parts joined
-      # by `.`), or null when absent. Only a bundle needs one.
-      identifier =
-        let
-          value = declaration.identifier or null;
-        in
-        if value == null then
-          null
-        else if
-          builtins.isString value && builtins.match "[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+" value != null
-        then
-          value
-        else
-          throw "${recipe}: `identifier` in ${key} must be a reverse-DNS name: letters, digits and `-` in two or more parts joined by `.`, as org.example.app";
+      inherit (desktopDeclaration { inherit lib recipe manifest; })
+        metadata
+        key
+        declaration
+        title
+        identifier
+        ;
+      parts = desktopParts {
+        inherit
+          workspace
+          recipe
+          crate
+          version
+          title
+          identifier
+          ;
+      };
+      inherit (parts) app;
 
       # The archives a desktop app's build system offers. Each is built
       # lazily, so a system's own is the only one evaluated.
@@ -1037,36 +1325,6 @@ in
         }
       );
 
-      # `icon.png` beside the crate's `Cargo.toml`, read from the workspace's
-      # root rather than its source, so a new icon rebuilds only what holds
-      # it.
-      iconPath = "${workspace.crateDir}/${crate}/icon.png";
-      icon =
-        if builtins.pathExists (workspace.root + "/${iconPath}") then
-          workspace.root + "/${iconPath}"
-        else
-          throw "${recipe}: ${crate} has no ${iconPath}, the app's icon";
-      # Exact squares, as PNG with an alpha channel and no time stamps.
-      resize = size: dest: ''
-        magick ${icon} -resize ${toString size}x${toString size}! -strip PNG32:${dest}
-      '';
-      icns = pkgs.runCommand "${crate}-icns" { nativeBuildInputs = [ pkgs.imagemagick ]; } (
-        lib.concatMapStrings (size: resize size "icon_${toString size}.png") iconSizes
-        + ''
-          ${pkgs.libicns}/bin/png2icns $out ${
-            lib.concatMapStringsSep " " (size: "icon_${toString size}.png") iconSizes
-          }
-        ''
-      );
-      iconSizes = [
-        16
-        32
-        128
-        256
-        512
-        1024
-      ];
-
       # The paths forge writes in a target: in the bundle's `Contents/`, or
       # in the Linux prefix.
       owned =
@@ -1126,200 +1384,53 @@ in
           place ${lib.escapeShellArg path} ${lib.escapeShellArg "${checkedFiles.${target}.${path}}"}
         '') (builtins.attrNames (checkedFiles.${target} or { }));
 
-      # The bundle, `$out/<title>.app`: `Info.plist`, the app alone in
-      # `MacOS/`, its icon, then the declared files. codesign does not
-      # police where code lies, so every file is judged by its type: Mach-O
-      # code only at `MacOS/<crate>`, in `Helpers/` (where only flat Mach-O
-      # files go) or under `Frameworks/`. A `runCommand` has no fixup phase,
-      # so nothing is stripped or re-signed; copies dereference links, so the
-      # bundle holds none. The release job seals it.
-      app = "${title}.app";
-      plist = pkgs.writeText "${crate}-Info.plist" (
-        lib.generators.toPlist { escape = true; } {
-          CFBundleExecutable = crate;
-          CFBundleIdentifier = identifier;
-          CFBundleName = title;
-          CFBundleDisplayName = title;
-          CFBundleShortVersionString = version;
-          CFBundleVersion = version;
-          CFBundlePackageType = "APPL";
-          CFBundleIconFile = "AppIcon";
-          CFBundleInfoDictionaryVersion = "6.0";
-          LSMinimumSystemVersion = pkgs.stdenv.hostPlatform.darwinMinVersion;
-          NSHighResolutionCapable = true;
-        }
-      );
-      bundle =
-        pkgs.runCommand "${crate}-${version}"
-          {
-            nativeBuildInputs = [ pkgs.file ];
-            passthru = {
-              binary = darwinBuild;
-              bundle = app;
-              inherit version;
-            };
-          }
-          (
-            ''
-              app="$out"/${lib.escapeShellArg app}
-              contents=$app/Contents
-            ''
-            + placeFunction {
-              inherit recipe;
-              target = "darwin-aarch64";
-              base = "$contents";
-            }
-            + ''
-              mkdir -p "$contents/MacOS" "$contents/Resources"
-              cp ${plist} "$contents/Info.plist"
-              cp ${darwinBuild}/bin/${crate} "$contents/MacOS/${crate}"
-              cp ${icns} "$contents/Resources/AppIcon.icns"
-              chmod -R u+w "$app"
-            ''
-            + places "darwin-aarch64"
-            + ''
-              find "$app" -type l > "$TMPDIR/links"
-              if [ -s "$TMPDIR/links" ]; then
-                echo "${recipe}: ${app} holds symlinks:" >&2
-                cat "$TMPDIR/links" >&2
-                exit 1
-              fi
-              : > "$TMPDIR/misplaced"
-              if [ -d "$contents/Helpers" ]; then
-                find "$contents/Helpers" -mindepth 1 -type d | while IFS= read -r path; do
-                  echo "  ''${path#"$contents/"}: Helpers/ is flat, holding helper tools alone" >> "$TMPDIR/misplaced"
-                done
-              fi
-              find "$app" -type f | LC_ALL=C sort | while IFS= read -r path; do
-                relative=''${path#"$contents/"}
-                case $(file -b "$path") in
-                  Mach-O*) code=yes ;;
-                  *) code= ;;
-                esac
-                case "$relative" in
-                  MacOS/${crate} | Frameworks/*) ;;
-                  Helpers/*/*) ;;
-                  Helpers/*)
-                    [ -n "$code" ] || echo "  $relative: Helpers/ holds helper tools, Mach-O code, and this is not" >> "$TMPDIR/misplaced"
-                    ;;
-                  *)
-                    [ -z "$code" ] || echo "  $relative: Mach-O code goes in Helpers/ (helper tools, flat) or under Frameworks/" >> "$TMPDIR/misplaced"
-                    ;;
-                esac
-              done
-              if [ -s "$TMPDIR/misplaced" ]; then
-                echo "${recipe}: ${app}'s Contents/ holds files where they do not belong:" >&2
-                cat "$TMPDIR/misplaced" >&2
-                exit 1
-              fi
-            ''
-          );
+      bundle = parts.bundle {
+        binary = darwinBuild;
+        places = places "darwin-aarch64";
+      };
 
-      # The Linux install prefix: `bin/<crate>` when `binary` is a build, the
-      # launcher entry named for the crate (the window's `app_id`, so its
-      # name and `StartupWMClass` match the window), the icon, then the
-      # declared files. As a release target it has no binary: the release
-      # binary is built outside Nix, on a runner whose glibc sets the floor,
-      # with what `passthru.native` gives, and placed at `bin/<crate>`.
-      entry = pkgs.writeText "${crate}.desktop" ''
-        [Desktop Entry]
-        Type=Application
-        Name=${title}
-        Exec=${crate}
-        Icon=${crate}
-        StartupWMClass=${crate}
-        Terminal=false
-      '';
-      vendor = craneLib.vendorCargoDeps { inherit (workspace) src; };
+      # The Linux prefix around `binary`, or, as the release target, around
+      # none, with what the release job needs to build `bin/<crate>` with
+      # the flake's toolchain and the runner's C toolchain and libraries.
       linuxPrefix =
         binary:
-        pkgs.runCommand "${crate}-${version}"
-          {
-            nativeBuildInputs = [ pkgs.imagemagick ];
-            passthru = {
-              inherit version;
-            }
-            // (
-              if binary == null then
-                {
-                  # What the release job needs to build `bin/<crate>` with the
-                  # flake's toolchain and the runner's C toolchain and
-                  # libraries.
-                  native = {
-                    inherit crate;
-                    triple = "x86_64-unknown-linux-gnu";
-                    # The build toolchain, without `rust-src`: with it, rustc
-                    # maps std's `/rustc/<commit>/` paths back to the store,
-                    # and panic locations would name it.
-                    toolchain = workspace.buildToolchain;
-                    # The crates the Nix build vendored, read `--offline`
-                    # through `<vendor>/config.toml`.
-                    inherit vendor;
-                    # The linker is the runner's `cc`, not the toolchain's
-                    # `ld.lld`, whose Nix wrapper adds a run path. The
-                    # vendored crates' paths are remapped, so their panic
-                    # locations name `/cargo/vendor/…`, not the store.
-                    rustflags = "-C linker-features=-lld --remap-path-prefix=${vendor}=/cargo/vendor";
-                    # The runner builds against its own glibc, which sets
-                    # the floor: the two move together.
-                    runner = "ubuntu-22.04";
-                    glibc = "2.35";
-                    # The apt packages the build links against (the image's
-                    # own `pkgconf` finds them), and those a run needs.
-                    packages = [
-                      "libxkbcommon-dev"
-                      "libxkbcommon-x11-dev"
-                      "libxcb1-dev"
-                      "libfontconfig-dev"
-                    ];
-                    runtime = [
-                      "libxkbcommon0"
-                      "libxkbcommon-x11-0"
-                      "libxcb1"
-                      "libvulkan1"
-                      "libwayland-client0"
-                      "libx11-xcb1"
-                      "libegl1"
-                    ];
-                    # The shared libraries the binary may name.
-                    needed = [
-                      "libxcb.so.1"
-                      "libxkbcommon.so.0"
-                      "libxkbcommon-x11.so.0"
-                      "libgcc_s.so.1"
-                      "libm.so.6"
-                      "libc.so.6"
-                      "ld-linux-x86-64.so.2"
-                    ];
-                  };
-                }
-              else
-                { inherit binary; }
-            );
-            meta.mainProgram = crate;
-          }
-          (
-            placeFunction {
-              inherit recipe;
-              target = "linux-x86_64";
-              base = "$out";
-            }
-            + ''
-              mkdir -p $out/share/applications $out/share/icons/hicolor/512x512/apps
-            ''
-            + lib.optionalString (binary != null) ''
-              mkdir -p $out/bin
-              cp ${binary}/bin/${crate} $out/bin/${crate}
-            ''
-            + ''
-              cp ${entry} $out/share/applications/${crate}.desktop
-            ''
-            + resize 512 "$out/share/icons/hicolor/512x512/apps/${crate}.png"
-            + ''
-              chmod -R u+w $out
-            ''
-            + places "linux-x86_64"
-          );
+        parts.linuxPrefix {
+          inherit binary;
+          native = parts.linuxNative // {
+            # cargo's arguments after `--package <crate>`, and the profile
+            # whose folder under `target/<triple>/` holds the binary.
+            cargoArgs = [ "--release" ];
+            profile = "release";
+            # The apt packages the build links against (the image's
+            # own `pkgconf` finds them), and those a run needs.
+            packages = [
+              "libxkbcommon-dev"
+              "libxkbcommon-x11-dev"
+              "libxcb1-dev"
+              "libfontconfig-dev"
+            ];
+            runtime = [
+              "libxkbcommon0"
+              "libxkbcommon-x11-0"
+              "libxcb1"
+              "libvulkan1"
+              "libwayland-client0"
+              "libx11-xcb1"
+              "libegl1"
+            ];
+            # The shared libraries the binary may name.
+            needed = [
+              "libxcb.so.1"
+              "libxkbcommon.so.0"
+              "libxkbcommon-x11.so.0"
+              "libgcc_s.so.1"
+              "libm.so.6"
+              "libc.so.6"
+              "ld-linux-x86-64.so.2"
+            ];
+          };
+          places = places "linux-x86_64";
+        };
 
       # The app on this system, for `nix build` and `nix run`: on macOS
       # `Applications/<title>.app` with `bin/<crate>` linking to its
@@ -1363,10 +1474,9 @@ in
     # np and forge disagree on its kind.
     if !isDesktop manifest then
       throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a desktop app: give it that key, or build it with the recipe for its kind, as np does"
-    # A Bevy app has no build or release in forge yet, and np binds no
-    # `rust.desktop` for one.
+    # A Bevy app has a recipe of its own, which np binds for one.
     else if engineOf manifest.toml == "bevy" then
-      throw "${recipe}: ${key} sets `engine = \"bevy\"`, so ${crate} is a Bevy app: forge does not build or release a Bevy app yet, and np binds no `rust.desktop` for one"
+      throw "${recipe}: ${key} sets `engine = \"bevy\"`, so ${crate} is a Bevy app: build it with `rust.bevy`, as np does for a Bevy app"
     else
       {
         package = builtins.seq checked (
@@ -1378,6 +1488,376 @@ in
             linuxPrefix linuxBuild
         );
         release.targets = builtins.seq checked selected;
+      };
+
+  # A Bevy app's crate: a desktop app whose `[package.metadata.np.desktop]`
+  # sets `engine = "bevy"`. `package` is its web build, the site `np deploy`
+  # serves, on every system. `release.targets` are its four targets, each
+  # on the system that builds it: on `aarch64-darwin` the `<title>.app`
+  # bundle built in Nix; on `x86_64-linux` the Linux and Windows install
+  # prefixes around binaries the release job builds outside Nix, and the
+  # web site. Every archive carries the crate's `assets/`. `release.refusal`
+  # is why the web build cannot be made (the workspace's `wasm-bindgen`
+  # stand-in), or null; the release refuses the piece with it before any
+  # build.
+  bevy =
+    { workspace, crate }:
+    let
+      inherit (workspace)
+        pkgs
+        system
+        craneLib
+        window
+        ;
+      inherit (pkgs) lib;
+      recipe = "forge rust.bevy";
+      manifest = crateManifest workspace crate;
+      args = pieceArgs workspace crate manifest;
+      inherit (args) version;
+      inherit (desktopDeclaration { inherit lib recipe manifest; })
+        metadata
+        key
+        declaration
+        title
+        identifier
+        ;
+      parts = desktopParts {
+        inherit
+          workspace
+          recipe
+          crate
+          version
+          title
+          identifier
+          ;
+      };
+
+      # The crate's folder, read from the workspace's root rather than its
+      # source, as the icon is, so new assets or a new page rebuild only
+      # what holds them.
+      crateFolder = "${workspace.crateDir}/${crate}";
+      fromRoot = path: workspace.root + "/${crateFolder}/${path}";
+      # `assets/`, Bevy's asset folder, when the crate has one.
+      assets = if builtins.pathExists (fromRoot "assets") then fromRoot "assets" else null;
+      # `web/`, the page around the web build: `web/index.html` and what it
+      # loads beside the glue.
+      page =
+        if builtins.pathExists (fromRoot "web/index.html") then
+          fromRoot "web"
+        else
+          throw "${recipe}: ${crate} has no ${crateFolder}/web/index.html, the page that loads its web build";
+      # `assets/` copied under `dest` (a shell path), when the crate has it.
+      copyAssets =
+        dest:
+        lib.optionalString (assets != null) ''
+          mkdir -p "$(dirname ${dest})"
+          cp -RL ${assets} ${dest}
+          chmod -R u+w ${dest}
+        '';
+
+      # Every build of the app names the vendored crates by `/cargo/vendor`,
+      # so no panic location in a binary or the wasm names the store.
+      remap = "--remap-path-prefix=${parts.vendor}=/cargo/vendor";
+      # The release configuration's cargo arguments, after
+      # `--package <crate>`: Bevy's release profile, the window binary
+      # alone, without the dev features the crate's defaults turn on.
+      profile = "bevy-release";
+      cargoArgs = [
+        "--profile"
+        profile
+        "--bin"
+        crate
+        "--no-default-features"
+      ];
+      # A crane build of the release configuration with `lib`, on
+      # dependencies of its own built the same way.
+      releaseArgs =
+        lib: extra:
+        let
+          buildArgs =
+            workspace.commonArgs
+            // extra
+            // {
+              cargoExtraArgs = "--locked --package ${crate} --bin ${crate} --no-default-features";
+              CARGO_BUILD_RUSTFLAGS = remap;
+              cargoVendorDir = parts.vendor;
+            };
+        in
+        buildArgs
+        // {
+          pname = crate;
+          inherit version;
+          cargoArtifacts = workspace.dependenciesOf lib buildArgs;
+        };
+
+      # The web build: `wasm32-unknown-unknown` in Bevy's web release
+      # profile with the workspace's wasm toolchain, bound by the
+      # `wasm-bindgen` CLI `Cargo.lock` locks, then shrunk by `wasm-opt -Os`.
+      webProfile = "bevy-web-release";
+      wasm = workspace.wasm.craneLib.buildPackage (
+        releaseArgs workspace.wasm.craneLib {
+          CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
+          CARGO_PROFILE = webProfile;
+        }
+        // {
+          installPhaseCommand = ''
+            mkdir -p $out
+            cp target/wasm32-unknown-unknown/${webProfile}/${crate}.wasm $out/
+          '';
+        }
+      );
+      bound =
+        pkgs.runCommand "${crate}-wasm-${version}"
+          {
+            nativeBuildInputs = [
+              workspace.wasmBindgen
+              pkgs.binaryen
+            ];
+          }
+          ''
+            wasm-bindgen --target web --no-typescript --out-name ${crate} --out-dir bound ${wasm}/${crate}.wasm
+            mkdir -p $out
+            cp -R bound/. $out/
+            chmod -R u+w $out
+            wasm-opt -Os bound/${crate}_bg.wasm -o $out/${crate}_bg.wasm
+          '';
+      # The site: the page, the glue and the wasm beside it, and `assets/`.
+      site =
+        pkgs.runCommand "${crate}-${version}"
+          {
+            passthru = {
+              inherit version;
+              wasm = bound;
+            };
+          }
+          (
+            ''
+              for name in ${crate}.js ${crate}_bg.wasm snippets assets; do
+                if [ -e ${page}/"$name" ]; then
+                  echo "${recipe}: ${crateFolder}/web/$name is a path the web build writes" >&2
+                  exit 1
+                fi
+              done
+              mkdir -p $out
+              cp -RL ${page}/. $out/
+              cp -R ${bound}/. $out/
+              chmod -R u+w $out
+            ''
+            + copyAssets "$out/assets"
+          );
+      # The site with brotli and gzip copies of the wasm and the glue, which
+      # a server sends to a browser that accepts them.
+      webBundle =
+        pkgs.runCommand "${crate}-${version}"
+          {
+            nativeBuildInputs = [ pkgs.brotli ];
+            passthru = {
+              inherit version site;
+            };
+          }
+          ''
+            mkdir -p $out/client
+            cp -R ${site}/. $out/client/
+            chmod -R u+w $out/client
+            for file in $out/client/${crate}_bg.wasm $out/client/${crate}.js; do
+              brotli -q 11 -k "$file"
+              gzip -9 -n -k "$file"
+            done
+          '';
+
+      # A start fails on a line of the app's output holding one of these:
+      # a panic, or a line Bevy logs at `ERROR` (a missing asset is one).
+      failures = [
+        "panicked at"
+        " ERROR "
+      ];
+
+      # The macOS app: the release configuration with Bevy's window inputs
+      # (none on macOS), made portable as `portableDarwin` does.
+      bevyWindow = window.engines.bevy;
+      portable = portableDarwin {
+        inherit pkgs;
+        binaries = [ "bin/${crate}" ];
+      };
+      darwinBuild = craneLib.buildPackage (
+        releaseArgs craneLib {
+          inherit (bevyWindow) nativeBuildInputs buildInputs;
+          CARGO_PROFILE = profile;
+        }
+        // portable
+        // {
+          nativeBuildInputs = bevyWindow.nativeBuildInputs ++ portable.nativeBuildInputs;
+        }
+      );
+
+      offered =
+        if system == "aarch64-darwin" then
+          {
+            darwin-aarch64 = parts.bundle {
+              binary = darwinBuild;
+              extra = copyAssets ''"$contents/Resources/assets"'';
+            };
+          }
+        else if system == "x86_64-linux" then
+          {
+            linux-x86_64 = parts.linuxPrefix {
+              binary = null;
+              native = parts.linuxNative // {
+                inherit cargoArgs profile failures;
+                # Bevy's build packages on Ubuntu, and those a run needs:
+                # ALSA and udev are linked, as is Wayland's client; X11,
+                # xkbcommon and Vulkan are opened by name.
+                packages = [
+                  "libasound2-dev"
+                  "libudev-dev"
+                  "libwayland-dev"
+                  "libxkbcommon-dev"
+                ];
+                runtime = [
+                  "libasound2"
+                  "libudev1"
+                  "libwayland-client0"
+                  "libxkbcommon0"
+                  "libxkbcommon-x11-0"
+                  "libx11-6"
+                  "libx11-xcb1"
+                  "libxcursor1"
+                  "libxi6"
+                  "libxrandr2"
+                  "libvulkan1"
+                ];
+                # The shared libraries the binary may name.
+                needed = [
+                  "libasound.so.2"
+                  "libudev.so.1"
+                  "libwayland-client.so.0"
+                  "libgcc_s.so.1"
+                  "libm.so.6"
+                  "libc.so.6"
+                  "ld-linux-x86-64.so.2"
+                ];
+              };
+              extra = copyAssets "$out/share/${crate}/assets";
+            };
+            # The prefix around `bin/<crate>.exe`, which the release job
+            # compiles on a Windows runner with rustup at the build
+            # toolchain's exact release and places.
+            windows-x86_64 =
+              pkgs.runCommand "${crate}-${version}"
+                {
+                  passthru = {
+                    inherit version;
+                    native = {
+                      inherit
+                        crate
+                        cargoArgs
+                        profile
+                        failures
+                        ;
+                      os = "windows";
+                      runner = "windows-2025";
+                      triple = "x86_64-pc-windows-msvc";
+                      toolchain = workspace.buildToolchain;
+                      # The C runtime linked in, so the app needs no Visual
+                      # C++ redistributable.
+                      rustflags = "-C target-feature=+crt-static";
+                      # The DLLs the `.exe` may import: each ships with
+                      # Windows 10 and 11.
+                      needed = [
+                        "advapi32.dll"
+                        "api-ms-win-core-synch-l1-2-0.dll"
+                        "avrt.dll"
+                        "bcrypt.dll"
+                        "bcryptprimitives.dll"
+                        "cfgmgr32.dll"
+                        "combase.dll"
+                        "comctl32.dll"
+                        "d3d12.dll"
+                        "dwmapi.dll"
+                        "dxgi.dll"
+                        "gdi32.dll"
+                        "hid.dll"
+                        "imm32.dll"
+                        "kernel32.dll"
+                        "ntdll.dll"
+                        "ole32.dll"
+                        "oleaut32.dll"
+                        "opengl32.dll"
+                        "propsys.dll"
+                        "setupapi.dll"
+                        "shell32.dll"
+                        "shlwapi.dll"
+                        "user32.dll"
+                        "userenv.dll"
+                        "uxtheme.dll"
+                        "winmm.dll"
+                        "ws2_32.dll"
+                        "xinput1_4.dll"
+                      ];
+                      runtime = [ ];
+                    };
+                  };
+                }
+                (
+                  ''
+                    mkdir -p $out
+                  ''
+                  + copyAssets "$out/share/${crate}/assets"
+                );
+            web = site;
+          }
+        else
+          { };
+
+      # A key a Bevy app may not set in `[package.metadata.np]`, and why.
+      refusedKeys = {
+        targets = "a Bevy app releases every target (darwin-aarch64, linux-x86_64, windows-x86_64 and web), so it selects none";
+        files = "a Bevy app's archives carry its assets/, not declared files";
+        generate = "it is a CLI's: a Bevy app ships no man page or completions";
+      };
+      refused = builtins.filter (name: metadata ? ${name}) (builtins.attrNames refusedKeys);
+
+      # Every check on the manifest and the crate's files: the key a table,
+      # no key a Bevy app may not set, a valid `title`, an `identifier`
+      # (every release builds the bundle), and the page and the icon.
+      checked = builtins.seq declaration (
+        builtins.seq
+          (
+            if refused != [ ] then
+              let
+                name = builtins.head refused;
+              in
+              throw "${recipe}: `[package.metadata.np] ${name}` in ${manifest.path}: ${refusedKeys.${name}}; remove it"
+            else
+              true
+          )
+          (
+            builtins.seq title (
+              builtins.seq identifier (
+                builtins.seq (
+                  if identifier == null then
+                    throw "${recipe}: ${key} needs `identifier`, the macOS bundle identifier (a reverse-DNS name, as org.example.app): a Bevy app always releases ${title}.app"
+                  else
+                    true
+                ) (builtins.seq page parts.icon)
+              )
+            )
+          )
+      );
+    in
+    # np reads the same key and engine, so this recipe for a crate np does
+    # not take for a Bevy app means np and forge disagree on its kind.
+    if !isDesktop manifest then
+      throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a Bevy app: give it that key with `engine = \"bevy\"`, or build it with the recipe for its kind, as np does"
+    else if engineOf manifest.toml != "bevy" then
+      throw "${recipe}: ${key} does not set `engine = \"bevy\"`, so ${crate} is a gpui app: build it with `rust.desktop`, as np does for one"
+    else
+      {
+        package = builtins.seq checked webBundle;
+        release = builtins.seq checked {
+          targets = offered;
+          refusal = workspace.wasmBindgen.refusal or null;
+        };
       };
 
   # A server crate: built, released by no target. A desktop app is refused.
