@@ -282,10 +282,13 @@ let
                   # C++ redistributable.
                   rustflags = "-C target-feature=+crt-static";
                   # The DLLs the `.exe` may import: each ships with
-                  # Windows 10 and 11.
+                  # Windows 10 and 11. A small Bevy 0.20 app with 2D and
+                  # audio, built on `windows-2025`, imports 21 of them;
+                  # Direct3D 12 it loads at run time.
                   needed = [
                     "advapi32.dll"
                     "api-ms-win-core-synch-l1-2-0.dll"
+                    "api-ms-win-core-winrt-l1-1-0.dll"
                     "avrt.dll"
                     "bcrypt.dll"
                     "bcryptprimitives.dll"
@@ -303,10 +306,14 @@ let
                     "ole32.dll"
                     "oleaut32.dll"
                     "opengl32.dll"
+                    "pdh.dll"
+                    "powrprof.dll"
                     "propsys.dll"
+                    "psapi.dll"
                     "setupapi.dll"
                     "shell32.dll"
                     "shlwapi.dll"
+                    "uiautomationcore.dll"
                     "user32.dll"
                     "userenv.dll"
                     "uxtheme.dll"
