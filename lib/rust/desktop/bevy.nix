@@ -277,7 +277,6 @@ let
                     failures
                     ;
                   os = "windows";
-                  runner = "windows-2025";
                   triple = "x86_64-pc-windows-msvc";
                   toolchain = workspace.buildToolchain;
                   # The C runtime linked in, so the app needs no Visual

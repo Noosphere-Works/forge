@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # The Linux runner the organisation names; forge names none of its own.
+    runs-on: ${{ vars.NP_LINUX_RUNNER }}
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@v23

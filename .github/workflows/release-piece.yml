@@ -7,13 +7,14 @@
 # it with the `lib.release.inspect` of the forge the project's flake locks, and packs it. A
 # desktop app's `darwin-aarch64` target is its `<Title>.app` bundle, which the job seals ad
 # hoc before inspecting it, and starts from the packed archive. Its `linux-x86_64` target is
-# an install prefix whose binary the job builds outside Nix, on the runner whose glibc is the
-# floor. Its `windows-x86_64` target (a Bevy app's) is an install prefix whose `.exe` the
-# `windows` job compiles on a Windows runner, with rustup at the flake's rustc, and `binary`
-# places. Its `web` target (a Bevy app's) is its site. `start` starts each native archive
+# an install prefix whose binary the job builds outside Nix, on the caller's
+# `linux_desktop_runner`, whose glibc must be the target's floor. Its `windows-x86_64` target
+# (a Bevy app's) is an install prefix whose `.exe` the `windows` job compiles on the caller's
+# `windows_runner`, with rustup at the flake's rustc, and `binary` places. Its `web` target (a Bevy app's) is its site. `start` starts each native archive
 # `binary` does not on a fresh runner of the kind that built it. `publish`, the only job
 # allowed to write, creates the GitHub release once every job it needs passed; a piece with
-# no targets publishes with no assets.
+# no targets publishes with no assets. Every runner is one `release.yml` gives: `build` and
+# `publish` run on `linux_runner`, the other jobs on the runner `plan` set for each target.
 #
 # `build`, `windows` and `binary` read the optional `NP_GIT_TOKEN` (see `release.yml`) so
 # Nix, git and cargo can fetch the private github.com repositories the project depends on.
@@ -70,10 +71,9 @@ on:
                 type: string
                 default: ''
             linux_runner:
-                description: "The runner label for the `build` job. Empty: ubuntu-latest"
-                required: false
+                description: The runner label for the `build` and `publish` jobs
+                required: true
                 type: string
-                default: ''
             free_runner_disk:
                 description: As in `release.yml`
                 required: false
@@ -101,7 +101,7 @@ permissions:
 jobs:
     build:
         name: ${{ inputs.piece }} · build
-        runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
+        runs-on: ${{ inputs.linux_runner }}
         steps:
             # Opt-in (`free_runner_disk: 'true'`): crane's dependency build for a large
             # crate tree can exceed the ~14 GB GitHub's stock Linux runner has free.
@@ -209,8 +209,8 @@ jobs:
 
                   nix build ".#$PACKAGE" --print-build-logs
 
-    # A desktop app's Windows binary, compiled where Windows builds it: on the runner its
-    # target's `passthru.native.runner` names, which has no Nix. rustup installs the release
+    # A desktop app's Windows binary, compiled where Windows builds it: on the caller's
+    # `windows_runner` (`plan` sets it in `windows`), which has no Nix. rustup installs the release
     # of the flake's toolchain, and the job refuses unless that rustc's commit is the one
     # `plan` read from the flake's (`rustc -vV`), so the `.exe` is built by the dev shell's
     # compiler. The crates come from their registries under `--locked`, so `Cargo.lock`'s
@@ -533,8 +533,9 @@ jobs:
                   # crates the Nix build vendored and the flags that keep the store out of the
                   # binary (`--remap-path-prefix` of the vendored crates, and the runner's `cc`
                   # as the linker); the apt packages holding the window libraries it links; the
-                  # glibc floor, which is this runner's own glibc (`plan` chose the runner the
-                  # target names); and the libraries the binary may need. So the binary is
+                  # glibc floor, which must be this runner's own glibc (`plan` put the target on
+                  # the caller's `linux_desktop_runner`; a runner with another glibc fails here,
+                  # before the build); and the libraries the binary may need. So the binary is
                   # linked against this runner's libraries, as a native build: nothing is
                   # emulated or cross-compiled.
                   inspection=()
@@ -547,6 +548,13 @@ jobs:
                     triple=$(jq -r '.triple' <<< "$native")
                     rustflags=$(jq -r '.rustflags' <<< "$native")
                     glibc=$(jq -r '.glibc' <<< "$native")
+                    [[ "$glibc" =~ ^[0-9]+\.[0-9]+$ ]] || fail "$TARGET's passthru.native.glibc is \"$glibc\", not a glibc version such as 2.35"
+                    host=$(getconf GNU_LIBC_VERSION) || fail "this runner reports no glibc version (getconf GNU_LIBC_VERSION)"
+                    host=${host#glibc }
+                    echo "$TARGET: this runner's glibc is $host, the target's floor $glibc"
+                    if [ "$host" != "$glibc" ]; then
+                      fail "this runner's glibc is $host, not $TARGET's floor $glibc: linux_desktop_runner (or NP_LINUX_DESKTOP_RUNNER) must name an x86_64 runner whose glibc is $glibc, such as an Ubuntu 22.04 one for 2.35"
+                    fi
                     needed=$(jq -r '.needed | join(" ")' <<< "$native")
                     packages=$(jq -r '.packages | join(" ")' <<< "$native")
                     for package in $packages; do
@@ -669,8 +677,8 @@ jobs:
                   if-no-files-found: error
 
     # A desktop app's Linux and Windows archives, each started where nothing of its build is
-    # installed: a fresh runner of the kind that built it (`plan`'s `starts`, from the
-    # target's `passthru.native`), with colour off (NO_COLOR), so the app's output is plain
+    # installed: a fresh runner of the kind that built it (`plan`'s `starts`: the caller's
+    # `linux_desktop_runner` or `windows_runner`), with colour off (NO_COLOR), so the app's output is plain
     # text. The start fails if a line of that output holds one of the target's `failures`
     # (`panicked at`, and for a Bevy app ` ERROR `, a line at Bevy's ERROR level, as a
     # missing asset is).
@@ -847,7 +855,7 @@ jobs:
         # archive `start` starts has started; one with none once it built, with the binary
         # and start jobs skipped.
         if: ${{ !cancelled() && needs.build.result == 'success' && (fromJSON(inputs.targets)[0] == null || needs.binary.result == 'success') && (fromJSON(inputs.starts)[0] == null || needs.start.result == 'success') }}
-        runs-on: ubuntu-latest
+        runs-on: ${{ inputs.linux_runner }}
         permissions:
             contents: write
         steps:

@@ -13,6 +13,14 @@
 # `nix eval` can fetch a cargo git dependency through crane) and the piece's `build`
 # and `binary` jobs use it to read private github.com repositories; `publish` never
 # receives it and publishes with the run's own token. Without it, nothing changes.
+#
+# Every job runs on a runner the project names; forge names none. Each runner is its
+# input (`linux_runner`, `macos_runner`, `windows_runner`, `linux_desktop_runner`) or,
+# when that is empty, the Actions variable of the repository or organisation running
+# the release (`NP_LINUX_RUNNER`, `NP_MACOS_RUNNER`, `NP_WINDOWS_RUNNER`,
+# `NP_LINUX_DESKTOP_RUNNER`): a called workflow reads its caller's variables, and this
+# repository's own dispatch passes no inputs. `plan` runs on the Linux runner and
+# refuses a piece whose targets need a runner that is empty, naming the input.
 name: Release
 
 on:
@@ -49,22 +57,27 @@ on:
                 type: string
                 default: ''
             linux_runner:
-                description: "The runner label for Linux jobs, except a desktop app's Linux build and start, which run on the runner its target names. Empty: ubuntu-latest"
+                description: "The runner label for every Linux job but a desktop app's Linux build and start, `plan` and `publish` included. Empty: the NP_LINUX_RUNNER variable"
                 required: false
                 type: string
                 default: ''
             macos_runner:
-                description: "The runner label for macOS jobs. Empty: macos-15"
+                description: "The runner label for macOS jobs, needed when a piece has a darwin target. Empty: the NP_MACOS_RUNNER variable"
                 required: false
                 type: string
                 default: ''
             windows_runner:
-                description: "The runner label for a desktop app's Windows compile and start. Empty: the runner its target names (windows-2025)"
+                description: "The runner label for a desktop app's Windows compile and start, needed when a piece has a Windows target. Empty: the NP_WINDOWS_RUNNER variable"
+                required: false
+                type: string
+                default: ''
+            linux_desktop_runner:
+                description: "The runner label for a desktop app's Linux build and start, needed when a piece has one: an x86_64 runner whose glibc is the target's floor (2.35, Ubuntu 22.04). Empty: the NP_LINUX_DESKTOP_RUNNER variable"
                 required: false
                 type: string
                 default: ''
             free_runner_disk:
-                description: "`true` to delete the Linux runner's preinstalled toolchains before building, for a large build on a runner with little free disk (GitHub's ~14 GB). Anything else: no"
+                description: "`true` to delete the Linux runner's preinstalled toolchains before building, for a large build on a runner with little free disk. Anything else: no"
                 required: false
                 type: string
                 default: ''
@@ -93,7 +106,7 @@ concurrency:
 
 jobs:
     plan:
-        runs-on: ubuntu-latest
+        runs-on: ${{ inputs.linux_runner || vars.NP_LINUX_RUNNER }}
         outputs:
             releases: ${{ steps.plan.outputs.releases }}
         steps:
@@ -115,9 +128,10 @@ jobs:
                   TARGET_SHA: ${{ inputs.target_sha }}
                   RELEASES: ${{ inputs.releases }}
                   NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
-                  LINUX_RUNNER: ${{ inputs.linux_runner }}
-                  MACOS_RUNNER: ${{ inputs.macos_runner }}
-                  WINDOWS_RUNNER: ${{ inputs.windows_runner }}
+                  LINUX_RUNNER: ${{ inputs.linux_runner || vars.NP_LINUX_RUNNER }}
+                  MACOS_RUNNER: ${{ inputs.macos_runner || vars.NP_MACOS_RUNNER }}
+                  WINDOWS_RUNNER: ${{ inputs.windows_runner || vars.NP_WINDOWS_RUNNER }}
+                  LINUX_DESKTOP_RUNNER: ${{ inputs.linux_desktop_runner || vars.NP_LINUX_DESKTOP_RUNNER }}
               run: |
                   # Check every release `np release` dispatched against the commit it pinned, find
                   # each piece's release targets, and hand the checked list to the piece jobs.
@@ -147,10 +161,20 @@ jobs:
                   fi
                   unset NP_GIT_TOKEN
 
-                  # The systems whose release targets a runner builds, each `<system> <runner>`.
-                  # The flake's other systems are not released.
-                  runners="x86_64-linux ${LINUX_RUNNER:-ubuntu-latest}
-                  aarch64-darwin ${MACOS_RUNNER:-macos-15}"
+                  # The systems whose release targets a runner builds, each `<system> <runner>
+                  # <input>`, the input naming the runner. The flake's other systems are not
+                  # released. This job runs on the Linux runner, so it is never empty here; an
+                  # empty macOS runner is a problem only for a piece with a darwin target.
+                  runners="x86_64-linux ${LINUX_RUNNER} linux_runner
+                  aarch64-darwin ${MACOS_RUNNER:--} macos_runner"
+
+                  # A piece's targets need a runner whose input and variable are both empty:
+                  # what needs it, and where to set it.
+                  needs_runner() {
+                    local piece=$1 input=$2 variable what=$3
+                    variable=NP_$(tr '[:lower:]' '[:upper:]' <<< "$input")
+                    problem "$piece: $what, and $input is empty: pass $input to forge's release, or set the $variable Actions variable"
+                  }
 
                   problems=""
 
@@ -399,15 +423,16 @@ jobs:
                   # `passthru.native`, and `starts` lists it with its runner, its run-time packages
                   # (`runtime`), its `os` and the strings that fail its start (`failures`,
                   # `panicked at` when it names none):
-                  # - `os` `linux` (the default): it builds on the runner `native.runner` names,
-                  #   whatever `linux_runner` is, since that runner's glibc is the binary's floor;
-                  # - `os` `windows`: its `.exe` is compiled on `native.runner` (or `windows_runner`,
-                  #   when set; it starts there too) with rustup at the release of
-                  #   `native.toolchain` (`windows` gives the release and the commit hash
-                  #   `rustc -vV` reports, which that job checks), and the target's prefix is built
-                  #   on its system's runner, which places the `.exe`.
+                  # - `os` `linux` (the default): it builds and starts on `linux_desktop_runner`,
+                  #   whose glibc must be the target's floor (`native.glibc`; the build job
+                  #   checks it);
+                  # - `os` `windows`: its `.exe` is compiled on `windows_runner` (it starts there
+                  #   too) with rustup at the release of `native.toolchain` (`windows` gives the
+                  #   release and the commit hash `rustc -vV` reports, which that job checks),
+                  #   and the target's prefix is built on its system's runner, which places the
+                  #   `.exe`.
                   plan_targets() {
-                    local index=$1 piece kind targets='[]' windows='[]' starts='[]' systems="" system runner present listed entries natives twice target
+                    local index=$1 piece kind targets='[]' windows='[]' starts='[]' systems="" system runner input unrun present listed entries natives twice target
                     local refusal refused="" attribute compile toolchain about release commit
                     piece=$(jq -r --argjson i "$index" '.[$i].piece' <<< "$checked")
                     kind=$(jq -r --argjson i "$index" '.[$i].kind' <<< "$checked")
@@ -415,7 +440,8 @@ jobs:
                     # A piece that is not a token is a problem already, and never reaches nix.
                     local token='^[A-Za-z0-9_][A-Za-z0-9_-]*$'
                     if [[ "$piece" =~ $token ]]; then
-                      while read -r system runner; do
+                      while read -r system runner input; do
+                        [ "$runner" != - ] || runner=""
                         systems+="${systems:+ or }$system"
                         if ! present=$(nix eval --json ".#legacyPackages.$system" --apply "p: (p.npRelease or {}) ? \"$piece\""); then
                           problem "$piece: the flake's $system legacyPackages do not evaluate"
@@ -450,24 +476,38 @@ jobs:
                           problem "$piece: the flake's $system release targets are not a list of names: $listed"
                           continue
                         fi
+                        if [ -z "$runner" ] && [ "$(jq length <<< "$entries")" -gt 0 ]; then
+                          needs_runner "$piece" "$input" "its $system targets ($(jq -r 'map(.target) | join(", ")' <<< "$entries")) build on that runner"
+                          continue
+                        fi
                         if [ "$kind" = desktop ]; then
                           if ! natives=$(nix eval --json ".#legacyPackages.$system.npRelease.$piece.targets" \
-                            --apply 'builtins.mapAttrs (_: target: if target ? native then { inherit (target.native) runner runtime; os = target.native.os or "linux"; failures = target.native.failures or [ "panicked at" ]; } else null)'); then
+                            --apply 'builtins.mapAttrs (_: target: if target ? native then { inherit (target.native) runtime; os = target.native.os or "linux"; failures = target.native.failures or [ "panicked at" ]; } else null)'); then
                             problem "$piece: the flake's $system release targets' native builds do not evaluate"
                             continue
                           fi
                           if ! jq -e 'all(.[]; . == null or (
-                            (.runner | type == "string" and length > 0)
-                            and (.runtime | type == "array" and all(.[]; type == "string"))
+                            (.runtime | type == "array" and all(.[]; type == "string"))
                             and (.os == "linux" or .os == "windows")
                             and (.failures | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
                           ))' <<< "$natives" > /dev/null; then
-                            problem "$piece: the flake's $system passthru.native gives no runner name, no list of run-time packages, an os other than linux or windows, or failures that are not a list of strings: $natives"
+                            problem "$piece: the flake's $system passthru.native gives no list of run-time packages, an os other than linux or windows, or failures that are not a list of strings: $natives"
                             continue
                           fi
-                          # `windows_runner`, when set, takes a Windows native's compile and start.
-                          natives=$(jq -c --arg runner "${WINDOWS_RUNNER:-}" \
-                            'map_values(if . != null and .os == "windows" and $runner != "" then .runner = $runner else . end)' <<< "$natives")
+                          # A Linux native builds and starts on `linux_desktop_runner`, a Windows one
+                          # compiles and starts on `windows_runner`.
+                          unrun=false
+                          if [ -z "${LINUX_DESKTOP_RUNNER:-}" ] && jq -e 'any(.[]; . != null and .os == "linux")' <<< "$natives" > /dev/null; then
+                            needs_runner "$piece" linux_desktop_runner "its Linux desktop target is built and started on an x86_64 runner whose glibc is its floor"
+                            unrun=true
+                          fi
+                          if [ -z "${WINDOWS_RUNNER:-}" ] && jq -e 'any(.[]; . != null and .os == "windows")' <<< "$natives" > /dev/null; then
+                            needs_runner "$piece" windows_runner "its Windows target is compiled and started on a Windows runner"
+                            unrun=true
+                          fi
+                          [ "$unrun" = false ] || continue
+                          natives=$(jq -c --arg linux "${LINUX_DESKTOP_RUNNER:-}" --arg windows "${WINDOWS_RUNNER:-}" \
+                            'map_values(if . == null then . elif .os == "windows" then .runner = $windows else .runner = $linux end)' <<< "$natives")
                           entries=$(jq -c --argjson natives "$natives" 'map(if $natives[.target].os == "linux" then .runner = $natives[.target].runner else . end)' <<< "$entries")
                           starts=$(jq -c --argjson natives "$natives" --argjson entries "$entries" '
                             . + [$entries[] | select($natives[.target]) | $natives[.target] as $native
@@ -480,8 +520,8 @@ jobs:
                               continue
                             fi
                             attribute=".#legacyPackages.$system.npRelease.$piece.targets.$target.native"
-                            if ! compile=$(nix eval --json "$attribute" --apply 'native: { inherit (native) runner triple rustflags cargoArgs profile; }'); then
-                              problem "$piece: $target's passthru.native gives no runner, triple, rustflags, cargoArgs or profile"
+                            if ! compile=$(nix eval --json "$attribute" --apply 'native: { inherit (native) triple rustflags cargoArgs profile; }'); then
+                              problem "$piece: $target's passthru.native gives no triple, rustflags, cargoArgs or profile"
                               continue
                             fi
                             if ! jq -e '(.triple | type == "string" and length > 0) and (.rustflags | type == "string")
@@ -606,7 +646,7 @@ jobs:
             target_sha: ${{ inputs.target_sha }}
             nix_cache: ${{ inputs.nix_cache }}
             nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
-            linux_runner: ${{ inputs.linux_runner }}
+            linux_runner: ${{ inputs.linux_runner || vars.NP_LINUX_RUNNER }}
             free_runner_disk: ${{ inputs.free_runner_disk }}
         secrets:
             NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
