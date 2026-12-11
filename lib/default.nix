@@ -3,7 +3,7 @@
 # passes, never forge's own nixpkgs.
 { inputs }:
 {
-  rust = import ./rust.nix { inherit inputs; };
+  rust = import ./rust { inherit inputs; };
   typescript = import ./typescript.nix { inherit inputs; };
   postgres = import ./postgres.nix;
   tools = import ./tools.nix;
