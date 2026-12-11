@@ -89,6 +89,15 @@ let
   # value.
   isDesktop = manifest: (manifest.toml.package.metadata.np or { }) ? desktop;
 
+  # What a recipe that is not a desktop app's says to a desktop app's
+  # manifest: the recipe np builds it with, for its engine.
+  desktopRecipe =
+    manifest:
+    if engineOf manifest.toml == "bevy" then
+      "build it with `rust.bevy`, as np does for a crate whose desktop key sets `engine = \"bevy\"`"
+    else
+      "build it with `rust.desktop`, as np does for a crate with that key";
+
   # A desktop app's engine, from `engine` in its
   # `[package.metadata.np.desktop]` table: `"bevy"`, or `"gpui"` for
   # anything else, an absent key included (np's doctor reports an unknown
@@ -245,6 +254,7 @@ let
       nativeTargets
       isDesktop
       engineOf
+      desktopRecipe
       selectTargets
       placeFunction
       checkFiles

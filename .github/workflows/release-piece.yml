@@ -8,13 +8,16 @@
 # desktop app's `darwin-aarch64` target is its `<Title>.app` bundle, which the job seals ad
 # hoc before inspecting it, and starts from the packed archive. Its `linux-x86_64` target is
 # an install prefix whose binary the job builds outside Nix, on the runner whose glibc is the
-# floor; `start` then starts that archive on a fresh runner of the same kind.
-# `publish`, the only job allowed to write, creates the GitHub release once every job it
-# needs passed; a piece with no targets publishes with no assets.
+# floor. Its `windows-x86_64` target (a Bevy app's) is an install prefix whose `.exe` the
+# `windows` job compiles on a Windows runner, with rustup at the flake's rustc, and `binary`
+# places. Its `web` target (a Bevy app's) is its site. `start` starts each native archive
+# `binary` does not on a fresh runner of the kind that built it. `publish`, the only job
+# allowed to write, creates the GitHub release once every job it needs passed; a piece with
+# no targets publishes with no assets.
 #
-# `build` and `binary` read the optional `NP_GIT_TOKEN` (see `release.yml`) so Nix and git
-# can fetch the private github.com repositories the flake depends on. `publish` does not
-# receive it.
+# `build`, `windows` and `binary` read the optional `NP_GIT_TOKEN` (see `release.yml`) so
+# Nix, git and cargo can fetch the private github.com repositories the project depends on.
+# `publish` does not receive it.
 name: Release piece
 
 on:
@@ -44,8 +47,12 @@ on:
                 description: The release targets `plan` found in the flake, as JSON (`[]` when it lists none)
                 required: true
                 type: string
+            windows:
+                description: "The binaries `windows` compiles, as JSON: {target, runner, triple, rustflags, cargoArgs, profile, release, commit} (`[]` for none)"
+                required: true
+                type: string
             starts:
-                description: "The targets `start` starts on a fresh runner, as JSON: {target, runner, runtime} (`[]` for none)"
+                description: "The targets `start` starts on a fresh runner, as JSON: {target, runner, runtime, os, failures} (`[]` for none)"
                 required: true
                 type: string
             target_sha:
@@ -199,9 +206,98 @@ jobs:
 
                   nix build ".#$PACKAGE" --print-build-logs
 
+    # A desktop app's Windows binary, compiled where Windows builds it: on the runner its
+    # target's `passthru.native.runner` names, which has no Nix. rustup installs the release
+    # of the flake's toolchain, and the job refuses unless that rustc's commit is the one
+    # `plan` read from the flake's (`rustc -vV`), so the `.exe` is built by the dev shell's
+    # compiler. The crates come from their registries under `--locked`, so `Cargo.lock`'s
+    # checksums hold; a private git dependency is read through `NP_GIT_TOKEN` with cargo's
+    # git CLI. `binary` places the `.exe` in the target's prefix, inspects and packs it.
+    windows:
+        name: compile ${{ matrix.target }}
+        if: fromJSON(inputs.windows)[0] != null
+        strategy:
+            fail-fast: false
+            matrix:
+                include: ${{ fromJSON(inputs.windows) }}
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ inputs.target_sha }}
+                  persist-credentials: false
+            - name: Compile the binary
+              shell: bash
+              env:
+                  PIECE: ${{ inputs.piece }}
+                  TARGET: ${{ matrix.target }}
+                  TRIPLE: ${{ matrix.triple }}
+                  TARGET_RUSTFLAGS: ${{ matrix.rustflags }}
+                  CARGO_ARGS: ${{ toJSON(matrix.cargoArgs) }}
+                  PROFILE: ${{ matrix.profile }}
+                  RELEASE: ${{ matrix.release }}
+                  COMMIT: ${{ matrix.commit }}
+                  NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
+              run: |
+                  # Compile `bin/<piece>.exe` for TARGET with rustup's RELEASE, checked against
+                  # COMMIT, and leave it in $RUNNER_TEMP/compiled for upload.
+                  #
+                  # Reads PIECE, TARGET, TRIPLE, TARGET_RUSTFLAGS, CARGO_ARGS (a JSON array of
+                  # cargo's arguments after `--package <piece>`), PROFILE (the folder under
+                  # `target/<triple>/` holding the binary), RELEASE, COMMIT and NP_GIT_TOKEN.
+                  set -euo pipefail
+
+                  fail() {
+                    echo "$PIECE: $*" >&2
+                    exit 1
+                  }
+
+                  [[ "$RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "\"$RELEASE\" is not a rustc release X.Y.Z"
+                  [[ "$PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || fail "\"$PROFILE\" is not a cargo profile name"
+                  rustup toolchain install "$RELEASE" --profile minimal --target "$TRIPLE" --no-self-update
+                  about=$(rustc "+$RELEASE" -vV)
+                  echo "$about"
+                  commit=$(awk '$1 == "commit-hash:" { print $2 }' <<< "$about")
+                  if [ "$commit" != "$COMMIT" ]; then
+                    fail "this runner's rustc $RELEASE is commit ${commit:-unknown}, not the dev shell's $COMMIT"
+                  fi
+
+                  # NP_GIT_TOKEN, when set, reads the private github.com repositories the
+                  # project's crates come from, for this step only: git's url rewrite carries
+                  # it, and cargo fetches with git's CLI, which reads the rewrite. Unset, git
+                  # and cargo run as configured.
+                  if [ -n "${NP_GIT_TOKEN:-}" ]; then
+                    export GIT_CONFIG_COUNT=1
+                    export GIT_CONFIG_KEY_0="url.https://x-access-token:$NP_GIT_TOKEN@github.com/.insteadOf"
+                    export GIT_CONFIG_VALUE_0=https://github.com/
+                    export CARGO_NET_GIT_FETCH_WITH_CLI=true
+                  fi
+                  unset NP_GIT_TOKEN
+
+                  arguments=()
+                  while IFS= read -r argument; do
+                    arguments+=("$argument")
+                  done < <(jq -r '.[]' <<< "$CARGO_ARGS")
+                  RUSTFLAGS="$TARGET_RUSTFLAGS" cargo "+$RELEASE" build --locked --target "$TRIPLE" \
+                    --package "$PIECE" ${arguments[@]+"${arguments[@]}"} \
+                    || fail "$PIECE did not build for $TARGET"
+
+                  compiled=$(cygpath -u "$RUNNER_TEMP")/compiled
+                  mkdir -p "$compiled"
+                  cp "target/$TRIPLE/$PROFILE/$PIECE.exe" "$compiled/$PIECE.exe"
+                  ls -l "$compiled"
+            # Named apart from the archives, which `publish` collects by the tag.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: compiled-${{ inputs.tag }}-${{ matrix.target }}
+                  path: ${{ runner.temp }}/compiled/
+                  if-no-files-found: error
+
     binary:
         name: ${{ matrix.target }}
-        if: fromJSON(inputs.targets)[0] != null
+        # After a desktop app's Windows compile, or with it skipped for every other piece.
+        needs: windows
+        if: ${{ !cancelled() && fromJSON(inputs.targets)[0] != null && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
         strategy:
             fail-fast: false
             matrix:
@@ -292,6 +388,11 @@ jobs:
             - uses: cachix/install-nix-action@v31
               with:
                   extra_nix_config: ${{ steps.nix.outputs.conf }}
+            - uses: actions/download-artifact@v4
+              if: inputs.kind == 'desktop' && matrix.target == 'windows-x86_64'
+              with:
+                  name: compiled-${{ inputs.tag }}-${{ matrix.target }}
+                  path: ${{ runner.temp }}/compiled
             # The inspector is the one in the forge the project's flake locks, so the rules
             # move with that input; a lock from before forge had one fails here.
             - name: Write the inspector recipe
@@ -324,6 +425,7 @@ jobs:
                   SYSTEM: ${{ matrix.system }}
                   TARGET_SHA: ${{ inputs.target_sha }}
                   ASSETS: ${{ runner.temp }}/assets
+                  COMPILED: ${{ runner.temp }}/compiled
                   NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
               run: |
                   # Build, inspect and pack one of a piece's release targets, a CLI's, a desktop
@@ -333,15 +435,18 @@ jobs:
                   # desktop app's `./<Title>.app`).
                   #
                   # Reads PIECE, KIND, TARGET, SYSTEM (the system this runner builds),
-                  # TARGET_SHA, ASSETS (the directory the archive lands in), NP_GIT_TOKEN and
-                  # the inspector recipe at $RUNNER_TEMP/inspect.nix. Whatever builds it, every
+                  # TARGET_SHA, ASSETS (the directory the archive lands in), COMPILED (where a
+                  # desktop app's Windows `.exe` was downloaded), NP_GIT_TOKEN and the
+                  # inspector recipe at $RUNNER_TEMP/inspect.nix. Whatever builds it, every
                   # file in the prefix must pass the inspector: a Linux executable static
                   # (musl), a Windows one free of unshipped mingw runtime DLLs, a macOS one
                   # signed, none linking /nix/store; a desktop app's bundle sealed, its code in
                   # Apple's places and linking only macOS's libraries; a desktop app's Linux
                   # binary dynamic, loading only the system's libraries and no glibc newer than
-                  # the floor. The job runs no CLI; a desktop app's bundle is started once from
-                  # the packed archive, and its Linux archive by `start`.
+                  # the floor; its Windows `.exe` a GUI program importing only the DLLs its
+                  # target allows; its site a page, glue and wasm naming no store path. The job
+                  # runs no CLI; a desktop app's bundle is started once from the packed
+                  # archive, and its Linux and Windows archives by `start`.
                   # macOS ships bash 3.2: no mapfile or associative arrays here.
                   set -euo pipefail
 
@@ -365,11 +470,16 @@ jobs:
 
                   # Checked before the build, so an unknown target costs no build.
                   case "$TARGET" in
-                    linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64) ;;
+                    linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64 | web) ;;
                     *) fail "$TARGET is not a target this workflow builds" ;;
                   esac
-                  if [ "$KIND" = desktop ] && [ "$TARGET" != darwin-aarch64 ] && [ "$TARGET" != linux-x86_64 ]; then
-                    fail "forge releases a desktop app for darwin-aarch64 and linux-x86_64 only, not $TARGET"
+                  if [ "$KIND" = desktop ]; then
+                    case "$TARGET" in
+                      darwin-aarch64 | linux-x86_64 | windows-x86_64 | web) ;;
+                      *) fail "forge releases a desktop app for darwin-aarch64, linux-x86_64, windows-x86_64 and web only, not $TARGET" ;;
+                    esac
+                  elif [ "$TARGET" = web ]; then
+                    fail "web is a desktop app's target (a Bevy app's site), not a $KIND's"
                   fi
 
                   build=$(mktemp -d)
@@ -390,10 +500,19 @@ jobs:
                   # identity lives in this one place; the seal records each helper in
                   # `Contents/Helpers/` and each framework as nested code, keeping their own ad
                   # hoc signatures, which forge's build gave them.
+                  # A bundle's start fails on a line of its output holding one of the target's
+                  # `passthru.failures` (a panic, and for a Bevy app a line at its ERROR level),
+                  # or `panicked at` when it names none.
                   bundle=""
+                  failures='["panicked at"]'
                   if [ "$KIND" = desktop ] && [ "$TARGET" = darwin-aarch64 ]; then
                     bundle=$(nix eval --raw ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.bundle") \
                       || fail "$TARGET has no passthru.bundle naming its <Title>.app"
+                    failures=$(nix eval --json ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET" \
+                      --apply 'target: target.failures or [ "panicked at" ]') \
+                      || fail "$TARGET's passthru.failures does not evaluate"
+                    jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<< "$failures" > /dev/null \
+                      || fail "$TARGET's passthru.failures is not a list of strings: $failures"
                     case "$bundle" in
                       */* | .app | ..app) fail "$TARGET's passthru.bundle is \"$bundle\", not a <Title>.app name" ;;
                       ?*.app) ;;
@@ -429,6 +548,14 @@ jobs:
                     for package in $packages; do
                       [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || fail "$TARGET's passthru.native.packages holds \"$package\", not an apt package name"
                     done
+                    profile=$(jq -r '.profile' <<< "$native")
+                    [[ "$profile" =~ ^[A-Za-z0-9_-]+$ ]] || fail "$TARGET's passthru.native.profile is \"$profile\", not a cargo profile name"
+                    jq -e '.cargoArgs | type == "array" and all(.[]; type == "string")' <<< "$native" > /dev/null \
+                      || fail "$TARGET's passthru.native.cargoArgs is not a list of strings"
+                    arguments=()
+                    while IFS= read -r argument; do
+                      arguments+=("$argument")
+                    done < <(jq -r '.cargoArgs[]' <<< "$native")
                     toolchain=$(nix build "$attribute.toolchain" --no-link --print-out-paths --print-build-logs) \
                       || fail "$TARGET's toolchain did not build"
                     vendor=$(nix build "$attribute.vendor" --no-link --print-out-paths --print-build-logs) \
@@ -445,13 +572,32 @@ jobs:
                     # build needs is passed, with a cargo home of its own.
                     env -i HOME="$HOME" PATH="/usr/bin:/bin:$toolchain/bin" RUSTC="$toolchain/bin/rustc" \
                       CARGO_HOME="$build/cargo" RUSTFLAGS="$rustflags" \
-                      "$toolchain/bin/cargo" build --release --locked --offline \
+                      "$toolchain/bin/cargo" build --locked --offline \
                       --config "$vendor/config.toml" --target "$triple" --target-dir "$build/target" \
-                      --package "$PIECE" \
+                      --package "$PIECE" ${arguments[@]+"${arguments[@]}"} \
                       || fail "$PIECE did not build for $TARGET"
                     mkdir -p "$prefix/bin"
-                    cp "$build/target/$triple/release/$PIECE" "$prefix/bin/$PIECE"
+                    cp "$build/target/$triple/$profile/$PIECE" "$prefix/bin/$PIECE"
                     inspection=("$glibc" "$needed")
+                  fi
+
+                  # A desktop app's Windows target is the install prefix around its `.exe`,
+                  # which the `windows` job compiled and this job downloaded; it is placed at
+                  # `bin/<piece>.exe` and inspected against the DLLs the target allows
+                  # (`passthru.native.needed`).
+                  if [ "$KIND" = desktop ] && [ "$TARGET" = windows-x86_64 ]; then
+                    native=$(nix eval --json ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.native" \
+                      --apply 'native: { inherit (native) crate needed; os = native.os or "linux"; }') \
+                      || fail "$TARGET has no passthru.native for its build"
+                    crate=$(jq -r '.crate' <<< "$native")
+                    [ "$crate" = "$PIECE" ] || fail "$TARGET's passthru.native builds $crate, not $PIECE"
+                    [ "$(jq -r '.os' <<< "$native")" = windows ] || fail "$TARGET's passthru.native.os is not windows"
+                    needed=$(jq -r '.needed | join(" ")' <<< "$native")
+                    [ -f "$COMPILED/$PIECE.exe" ] || fail "the windows job left no $PIECE.exe"
+                    [ ! -e "$prefix/bin/$PIECE.exe" ] || fail "$TARGET's prefix already holds bin/$PIECE.exe"
+                    mkdir -p "$prefix/bin"
+                    cp "$COMPILED/$PIECE.exe" "$prefix/bin/$PIECE.exe"
+                    inspection=("$needed")
                   fi
 
                   # FLAKE pins the checkout at TARGET_SHA (shallow: actions/checkout fetches
@@ -473,9 +619,10 @@ jobs:
                   tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$prefix" .
                   ls -l "$ASSETS"
 
-                  # A desktop app's bundle starts from its archive, unpacked to a fresh folder:
-                  # 20 s after `open` the process running the bundle's executable is alive, and
-                  # its output holds no panic. Then it is stopped.
+                  # A desktop app's bundle starts from its archive, unpacked to a fresh folder,
+                  # with colour off (NO_COLOR), so its output is plain text: 20 s after `open`
+                  # the process running the bundle's executable is alive, and its output holds
+                  # none of `failures`. Then it is stopped.
                   if [ -n "$bundle" ]; then
                     # The real path: `ps` shows the one the executable runs from.
                     fresh=$(cd "$(mktemp -d "$RUNNER_TEMP/start.XXXXXX")" && pwd -P)
@@ -483,7 +630,7 @@ jobs:
                     logs=$(mktemp -d "$RUNNER_TEMP/logs.XXXXXX")
                     : > "$logs/stdout"
                     : > "$logs/stderr"
-                    open -n -W --stdout "$logs/stdout" --stderr "$logs/stderr" "$fresh/$bundle" &
+                    open -n -W --env NO_COLOR=1 --stdout "$logs/stdout" --stderr "$logs/stderr" "$fresh/$bundle" &
                     opened=$!
                     sleep 20
                     # The process whose command runs `Contents/MacOS/<piece>` from the fresh
@@ -504,9 +651,11 @@ jobs:
                     if [ -z "$running" ]; then
                       fail "$bundle was not running 20 s after it was opened"
                     fi
-                    if grep -qF 'panicked at' "$logs/stdout" "$logs/stderr"; then
-                      fail "$bundle panicked after it was opened"
-                    fi
+                    while IFS= read -r pattern; do
+                      if grep -qF -- "$pattern" "$logs/stdout" "$logs/stderr"; then
+                        fail "$bundle's output holds \"$pattern\" after it was opened"
+                      fi
+                    done < <(jq -r '.[]' <<< "$failures")
                     echo "$PIECE: $bundle was running 20 s after it was opened"
                   fi
             - uses: actions/upload-artifact@v4
@@ -515,16 +664,26 @@ jobs:
                   path: ${{ runner.temp }}/assets/
                   if-no-files-found: error
 
-    # A desktop app's Linux archive, started where nothing of its build is installed: a fresh
-    # runner of the kind that built it (`plan`'s `starts`, from the target's
-    # `passthru.native`), given only the apt packages the app needs at run time
-    # (`native.runtime`) and the tools the check itself uses. The archive is installed as a
-    # user would install it, into `~/.local`; `ldd` must find every library, and under
+    # A desktop app's Linux and Windows archives, each started where nothing of its build is
+    # installed: a fresh runner of the kind that built it (`plan`'s `starts`, from the
+    # target's `passthru.native`), with colour off (NO_COLOR), so the app's output is plain
+    # text. The start fails if a line of that output holds one of the target's `failures`
+    # (`panicked at`, and for a Bevy app ` ERROR `, a line at Bevy's ERROR level, as a
+    # missing asset is).
+    #
+    # On Linux (`os` `linux`) the runner is given only the apt packages the app needs at run
+    # time (`native.runtime`) and the tools the check itself uses. The archive is installed
+    # as a user would install it, into `~/.local`; `ldd` must find every library, and under
     # `xvfb-run`, on Mesa's software rendering, a visible window whose X11 class is the
     # piece's name (the window's app id, the launcher entry's `StartupWMClass`) must appear
-    # within 20 s, with no panic in the app's output. The runner image already ships many
-    # run-time libraries, so a pass shows the listed packages suffice there, not that the
-    # list is complete for a bare system.
+    # within 20 s. The runner image already ships many run-time libraries, so a pass shows
+    # the listed packages suffice there, not that the list is complete for a bare system; the
+    # job prints the packages the libraries the app loaded come from.
+    #
+    # On Windows (`os` `windows`) the archive is unpacked into a fresh folder and
+    # `bin\<piece>.exe` started on Direct3D 12 (`WGPU_BACKEND=dx12`, which a runner without a
+    # GPU serves with WARP) with `PATH` cut to Windows' own folders, its output redirected to
+    # files; 20 s later it must still be running. Then it is stopped.
     start:
         name: start ${{ matrix.target }}
         needs: binary
@@ -539,18 +698,21 @@ jobs:
               with:
                   name: ${{ inputs.tag }}-${{ matrix.target }}
                   path: ${{ runner.temp }}/assets
-            - name: Start the app from its archive
+            - name: Start the app from its archive on Linux
+              if: matrix.os == 'linux'
               env:
                   PIECE: ${{ inputs.piece }}
                   TARGET: ${{ matrix.target }}
                   RUNTIME: ${{ matrix.runtime }}
+                  FAILURES: ${{ toJSON(matrix.failures) }}
                   ASSETS: ${{ runner.temp }}/assets
               run: |
                   # Install `<piece>-<target>.tar.gz` into ~/.local on this fresh runner and
                   # start it once under Xvfb, finding its window by class.
                   #
                   # Reads PIECE, TARGET, RUNTIME (the apt packages the app needs at run time,
-                  # separated by spaces) and ASSETS (the directory holding the archive).
+                  # separated by spaces), FAILURES (a JSON array of the strings that fail the
+                  # start) and ASSETS (the directory holding the archive).
                   set -euo pipefail
 
                   fail() {
@@ -576,7 +738,8 @@ jobs:
                   fi
 
                   # Inside the X server's session: start the app, wait up to 20 s for its
-                  # window, stop it. Exits 0 when the window appeared.
+                  # window, note the libraries it has loaded, stop it. Exits 0 when the window
+                  # appeared.
                   cat > "$RUNNER_TEMP/start.sh" <<'SH'
                   "$APP" > "$LOG" 2>&1 &
                   started=$!
@@ -587,23 +750,89 @@ jobs:
                     [ -n "$window" ] && break
                     kill -0 "$started" 2> /dev/null || break
                   done
+                  cat "/proc/$started/maps" > "$MAPS" 2> /dev/null || true
                   kill "$started" 2> /dev/null || true
                   wait "$started" 2> /dev/null || true
                   [ -n "$window" ]
                   SH
                   log="$RUNNER_TEMP/app.log"
+                  maps="$RUNNER_TEMP/app.maps"
                   : > "$log"
+                  : > "$maps"
                   status=0
-                  APP="$app" LOG="$log" CLASS="$PIECE" xvfb-run -a bash "$RUNNER_TEMP/start.sh" || status=$?
+                  APP="$app" LOG="$log" MAPS="$maps" CLASS="$PIECE" NO_COLOR=1 xvfb-run -a bash "$RUNNER_TEMP/start.sh" || status=$?
                   echo "bin/$PIECE's output:"
                   cat "$log"
+                  echo "The packages of the libraries bin/$PIECE loaded:"
+                  awk '$6 ~ /\.so/ { print $6 }' "$maps" | sort -u | while IFS= read -r library; do
+                    dpkg -S "$library" 2> /dev/null || dpkg -S "${library#/usr}" 2> /dev/null || echo "$library (no package): -"
+                  done | awk -F': ' '{ print $1 }' | tr ',' '\n' | awk '{ $1 = $1; print }' | sort -u | paste -s -d ' ' -
                   if [ "$status" -ne 0 ]; then
-                    fail "bin/$PIECE showed no window of class $PIECE within 20 s"
+                    fail "bin/$PIECE showed no window of class $PIECE within 20 s; the class is the name the app gives its window (winit's \`name\`, which must be the piece's name)"
                   fi
-                  if grep -qF 'panicked at' "$log"; then
-                    fail "bin/$PIECE panicked after it started"
-                  fi
+                  while IFS= read -r pattern; do
+                    if grep -qF -- "$pattern" "$log"; then
+                      fail "bin/$PIECE's output holds \"$pattern\" after it started"
+                    fi
+                  done < <(jq -r '.[]' <<< "$FAILURES")
                   echo "$PIECE: bin/$PIECE showed its window, class $PIECE"
+            - name: Start the app from its archive on Windows
+              if: matrix.os == 'windows'
+              shell: pwsh
+              env:
+                  PIECE: ${{ inputs.piece }}
+                  TARGET: ${{ matrix.target }}
+                  FAILURES: ${{ toJSON(matrix.failures) }}
+                  ASSETS: ${{ runner.temp }}/assets
+              run: |
+                  # Unpack `<piece>-<target>.tar.gz` into a fresh folder on this fresh runner
+                  # and start `bin\<piece>.exe` from it once.
+                  #
+                  # Reads PIECE, TARGET, FAILURES (a JSON array of the strings that fail the
+                  # start) and ASSETS (the directory holding the archive).
+                  $ErrorActionPreference = 'Stop'
+
+                  function Fail([string] $message) {
+                    [Console]::Error.WriteLine("${env:PIECE}: $message")
+                    exit 1
+                  }
+
+                  $fresh = Join-Path $env:RUNNER_TEMP 'start'
+                  New-Item -ItemType Directory -Path $fresh | Out-Null
+                  # Windows' own tar (bsdtar) reads the gzip.
+                  & "$env:SystemRoot\System32\tar.exe" -xzf (Join-Path $env:ASSETS "$env:PIECE-$env:TARGET.tar.gz") -C $fresh
+                  if ($LASTEXITCODE -ne 0) { Fail "tar could not unpack $env:PIECE-$env:TARGET.tar.gz" }
+                  $app = Join-Path $fresh "bin\$env:PIECE.exe"
+                  if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { Fail "the archive holds no bin\$env:PIECE.exe" }
+
+                  $stdout = Join-Path $env:RUNNER_TEMP 'app.stdout'
+                  $stderr = Join-Path $env:RUNNER_TEMP 'app.stderr'
+                  # The app's environment: Direct3D 12, plain output, and only Windows' own
+                  # folders to find DLLs in. Restored once it has started.
+                  $path = $env:PATH
+                  $env:WGPU_BACKEND = 'dx12'
+                  $env:NO_COLOR = '1'
+                  $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+                  $process = Start-Process -FilePath $app -WorkingDirectory $fresh -PassThru `
+                    -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+                  # Kept, so the exit code can be read after the process ends.
+                  $null = $process.Handle
+                  $env:PATH = $path
+                  Start-Sleep -Seconds 20
+                  $running = -not $process.HasExited
+                  if ($running) {
+                    Stop-Process -Id $process.Id -Force
+                    $process.WaitForExit()
+                  }
+                  Write-Output "bin\$env:PIECE.exe's output:"
+                  Get-Content -LiteralPath $stdout, $stderr
+                  if (-not $running) { Fail "bin\$env:PIECE.exe was not running 20 s after it started (exit code $($process.ExitCode))" }
+                  foreach ($pattern in ($env:FAILURES | ConvertFrom-Json)) {
+                    if (Select-String -LiteralPath $stdout, $stderr -SimpleMatch -Pattern $pattern -Quiet) {
+                      Fail "bin\$env:PIECE.exe's output holds `"$pattern`" after it started"
+                    }
+                  }
+                  Write-Output "${env:PIECE}: bin\$env:PIECE.exe was running 20 s after it started"
 
     publish:
         needs: [build, binary, start]

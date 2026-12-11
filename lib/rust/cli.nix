@@ -6,6 +6,7 @@
   knownTargets,
   nativeTargets,
   isDesktop,
+  desktopRecipe,
   selectTargets,
   placeFunction,
   checkFiles,
@@ -230,7 +231,7 @@ in
 # flake names: np reads the same key, so a CLI recipe for it means np
 # and forge disagree on its kind.
 if isDesktop manifest then
-  throw "forge rust.cli: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a CLI: build it with `rust.desktop`, as np does for a crate with that key"
+  throw "forge rust.cli: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a CLI: ${desktopRecipe manifest}"
 else
   {
     package =

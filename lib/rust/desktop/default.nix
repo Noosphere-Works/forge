@@ -178,7 +178,8 @@ let
 
       # The bundle, `$out/<title>.app`: `Info.plist`, the app alone in
       # `MacOS/`, its icon, then what `extra` adds under `$contents`, then
-      # `places` (`place` calls for declared files). codesign does not
+      # `places` (`place` calls for declared files), with `passthru` added to
+      # its own. codesign does not
       # police where code lies, so every file is judged by its type: Mach-O
       # code only at `MacOS/<crate>`, in `Helpers/` (where only flat Mach-O
       # files go) or under `Frameworks/`. A `runCommand` has no fixup phase,
@@ -189,6 +190,7 @@ let
           binary,
           extra ? "",
           places ? "",
+          passthru ? { },
         }:
         pkgs.runCommand "${crate}-${version}"
           {
@@ -197,7 +199,8 @@ let
               inherit binary;
               bundle = app;
               inherit version;
-            };
+            }
+            // passthru;
           }
           (
             ''

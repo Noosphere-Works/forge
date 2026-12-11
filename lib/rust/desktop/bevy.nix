@@ -214,6 +214,8 @@ let
         darwin-aarch64 = parts.bundle {
           binary = darwinBuild;
           extra = copyAssets ''"$contents/Resources/assets"'';
+          # The release job's start from the archive reads them.
+          passthru = { inherit failures; };
         };
       }
     else if system == "x86_64-linux" then

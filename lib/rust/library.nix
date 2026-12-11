@@ -3,6 +3,7 @@
   crateManifest,
   pieceArgs,
   isDesktop,
+  desktopRecipe,
   ...
 }:
 # A library crate: built, with nothing to install or release. A desktop
@@ -12,7 +13,7 @@ let
   manifest = crateManifest workspace crate;
 in
 if isDesktop manifest then
-  throw "forge rust.library: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a library: build it with `rust.desktop`, as np does for a crate with that key"
+  throw "forge rust.library: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a library: ${desktopRecipe manifest}"
 else
   {
     package = workspace.craneLib.buildPackage (

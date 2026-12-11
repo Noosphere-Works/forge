@@ -96,9 +96,14 @@ jobs:
               with:
                   ref: ${{ inputs.target_sha }}
                   persist-credentials: false
+            # nix-community.cachix.org serves fenix's prebuilt Rust toolchain, which
+            # `plan` builds for a Windows target to read its rustc release.
             - uses: cachix/install-nix-action@v31
               with:
-                  extra_nix_config: experimental-features = nix-command flakes
+                  extra_nix_config: |
+                      experimental-features = nix-command flakes
+                      extra-substituters = https://nix-community.cachix.org
+                      extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
             - name: Check the releases
               id: plan
               env:
@@ -115,9 +120,12 @@ jobs:
                   # {piece, tag, note, kind, package, version}) and NP_GIT_TOKEN; writes
                   # `releases=<json>` to GITHUB_OUTPUT, each release with `targets` added: a
                   # JSON array of {target, system, runner}, empty for a piece whose flake lists
-                  # none; and `starts`: a JSON array of {target, runner, runtime}, the desktop
-                  # app archives started on a fresh runner, empty for any other piece. Every
-                  # problem is reported, each naming its piece, before the run fails.
+                  # none; `windows`: a JSON array of {target, runner, triple, rustflags,
+                  # cargoArgs, profile, release, commit}, the desktop app binaries compiled on a
+                  # Windows runner with rustup, empty for any other piece; and `starts`: a JSON
+                  # array of {target, runner, runtime, os, failures}, the desktop app archives
+                  # started on a fresh runner, empty for any other piece. Every problem is
+                  # reported, each naming its piece, before the run fails.
                   set -euo pipefail
 
                   # NP_GIT_TOKEN, when set, reads the private github.com repositories the
@@ -369,20 +377,31 @@ jobs:
                     fi
                   }
 
-                  # Set the `targets` of release `index` in `planned`: every target its flake
-                  # lists under `legacyPackages.<system>.npRelease.<piece>.targets` for a system
-                  # in `runners`, with the runner that builds it. A CLI, a desktop app or a flake
-                  # piece must have that entry on every runner's system; any other piece has
-                  # targets only on the systems where it has one. An empty attrset adds nothing; a
-                  # CLI or a desktop app still needs at least one target in all, a flake piece may
-                  # have none and publish its note alone. A desktop app's `darwin-aarch64` is its
-                  # bundle, built on the macOS runner. A target whose build runs outside Nix, a
-                  # desktop app's `linux-x86_64`, names its runner in `passthru.native.runner`,
-                  # since that runner's glibc is the binary's floor; it builds there, whatever
-                  # `linux_runner` is, and `starts` lists it with the run-time packages
-                  # (`passthru.native.runtime`) its fresh-runner start installs.
+                  # Set the `targets`, `windows` and `starts` of release `index` in `planned`:
+                  # every target its flake lists under
+                  # `legacyPackages.<system>.npRelease.<piece>.targets` for a system in `runners`,
+                  # with the runner that builds it. A CLI, a desktop app or a flake piece must have
+                  # that entry on every runner's system; any other piece has targets only on the
+                  # systems where it has one. An empty attrset adds nothing; a CLI or a desktop app
+                  # still needs at least one target in all, a flake piece may have none and publish
+                  # its note alone.
+                  #
+                  # A desktop app's release may carry a `refusal`, why it cannot be built (a Bevy
+                  # app whose `wasm-bindgen` nixpkgs does not package): the piece is refused with
+                  # it here, before any build. Its `darwin-aarch64` is its bundle, built on the
+                  # macOS runner. A target whose binary is built outside Nix names how in
+                  # `passthru.native`, and `starts` lists it with its runner, its run-time packages
+                  # (`runtime`), its `os` and the strings that fail its start (`failures`,
+                  # `panicked at` when it names none):
+                  # - `os` `linux` (the default): it builds on the runner `native.runner` names,
+                  #   whatever `linux_runner` is, since that runner's glibc is the binary's floor;
+                  # - `os` `windows`: its `.exe` is compiled on `native.runner` with rustup at the
+                  #   release of `native.toolchain` (`windows` gives the release and the commit hash
+                  #   `rustc -vV` reports, which that job checks), and the target's prefix is built
+                  #   on its system's runner, which places the `.exe`.
                   plan_targets() {
-                    local index=$1 piece kind targets='[]' starts='[]' systems="" system runner present listed entries natives twice target
+                    local index=$1 piece kind targets='[]' windows='[]' starts='[]' systems="" system runner present listed entries natives twice target
+                    local refusal refused="" attribute compile toolchain about release commit
                     piece=$(jq -r --argjson i "$index" '.[$i].piece' <<< "$checked")
                     kind=$(jq -r --argjson i "$index" '.[$i].kind' <<< "$checked")
 
@@ -401,6 +420,16 @@ jobs:
                           esac
                           continue
                         fi
+                        if [ "$kind" = desktop ]; then
+                          if ! refusal=$(nix eval --json ".#legacyPackages.$system.npRelease.$piece" --apply 'release: release.refusal or null'); then
+                            problem "$piece: the flake's $system release does not evaluate"
+                            continue
+                          fi
+                          if [ "$refusal" != null ]; then
+                            refused=$(jq -r 'if type == "string" then . else tojson end' <<< "$refusal")
+                            continue
+                          fi
+                        fi
                         if ! listed=$(nix eval --json ".#legacyPackages.$system.npRelease.$piece.targets" --apply builtins.attrNames); then
                           problem "$piece: the flake's $system release targets do not evaluate"
                           continue
@@ -416,23 +445,66 @@ jobs:
                         fi
                         if [ "$kind" = desktop ]; then
                           if ! natives=$(nix eval --json ".#legacyPackages.$system.npRelease.$piece.targets" \
-                            --apply 'builtins.mapAttrs (_: target: if target ? native then { inherit (target.native) runner runtime; } else null)'); then
+                            --apply 'builtins.mapAttrs (_: target: if target ? native then { inherit (target.native) runner runtime; os = target.native.os or "linux"; failures = target.native.failures or [ "panicked at" ]; } else null)'); then
                             problem "$piece: the flake's $system release targets' native builds do not evaluate"
                             continue
                           fi
-                          if ! jq -e 'all(.[]; . == null or ((.runner | type == "string" and length > 0) and (.runtime | type == "array" and all(.[]; type == "string"))))' <<< "$natives" > /dev/null; then
-                            problem "$piece: the flake's $system passthru.native gives no runner name or no list of run-time packages: $natives"
+                          if ! jq -e 'all(.[]; . == null or (
+                            (.runner | type == "string" and length > 0)
+                            and (.runtime | type == "array" and all(.[]; type == "string"))
+                            and (.os == "linux" or .os == "windows")
+                            and (.failures | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+                          ))' <<< "$natives" > /dev/null; then
+                            problem "$piece: the flake's $system passthru.native gives no runner name, no list of run-time packages, an os other than linux or windows, or failures that are not a list of strings: $natives"
                             continue
                           fi
-                          entries=$(jq -c --argjson natives "$natives" 'map(if $natives[.target] then .runner = $natives[.target].runner else . end)' <<< "$entries")
+                          entries=$(jq -c --argjson natives "$natives" 'map(if $natives[.target].os == "linux" then .runner = $natives[.target].runner else . end)' <<< "$entries")
                           starts=$(jq -c --argjson natives "$natives" --argjson entries "$entries" '
-                            . + [$entries[] | select($natives[.target]) | {target, runner, runtime: ($natives[.target].runtime | join(" "))}]
+                            . + [$entries[] | select($natives[.target]) | $natives[.target] as $native
+                              | {target, runner: $native.runner, runtime: ($native.runtime | join(" ")), os: $native.os, failures: $native.failures}]
                           ' <<< "$starts")
+                          while read -r target; do
+                            [ -n "$target" ] || continue
+                            if [ "$system" != x86_64-linux ]; then
+                              problem "$piece: $target is compiled on Windows, and only an x86_64-linux target can be: its $system prefix cannot hold the .exe"
+                              continue
+                            fi
+                            attribute=".#legacyPackages.$system.npRelease.$piece.targets.$target.native"
+                            if ! compile=$(nix eval --json "$attribute" --apply 'native: { inherit (native) runner triple rustflags cargoArgs profile; }'); then
+                              problem "$piece: $target's passthru.native gives no runner, triple, rustflags, cargoArgs or profile"
+                              continue
+                            fi
+                            if ! jq -e '(.triple | type == "string" and length > 0) and (.rustflags | type == "string")
+                              and (.cargoArgs | type == "array" and all(.[]; type == "string")) and (.profile | type == "string" and length > 0)' <<< "$compile" > /dev/null; then
+                              problem "$piece: $target's passthru.native gives a triple, rustflags, cargoArgs or profile of the wrong type: $compile"
+                              continue
+                            fi
+                            # The release and commit of the flake's toolchain, which the Windows job's
+                            # rustup installs and checks.
+                            if ! toolchain=$(nix build "$attribute.toolchain" --no-link --print-out-paths); then
+                              problem "$piece: $target's toolchain did not build"
+                              continue
+                            fi
+                            if ! about=$("$toolchain/bin/rustc" -vV); then
+                              problem "$piece: $target's toolchain's rustc -vV failed"
+                              continue
+                            fi
+                            release=$(awk '$1 == "release:" { print $2 }' <<< "$about")
+                            commit=$(awk '$1 == "commit-hash:" { print $2 }' <<< "$about")
+                            if ! [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+                              problem "$piece: $target's toolchain is not a stable release with a commit hash (rustc -vV: $(paste -s -d ' ' - <<< "$about"))"
+                              continue
+                            fi
+                            windows=$(jq -c --argjson compile "$compile" --arg target "$target" --arg release "$release" --arg commit "$commit" \
+                              '. + [$compile + {target: $target, release: $release, commit: $commit}]' <<< "$windows")
+                          done <<< "$(jq -r 'to_entries[] | select(.value != null and .value.os == "windows") | .key' <<< "$natives")"
                         fi
                         targets=$(jq -c --argjson entries "$entries" '. + $entries' <<< "$targets")
                       done <<< "$runners"
 
-                      if { [ "$kind" = cli ] || [ "$kind" = desktop ]; } && [ "$(jq length <<< "$targets")" -eq 0 ]; then
+                      if [ -n "$refused" ]; then
+                        problem "$piece: $refused"
+                      elif { [ "$kind" = cli ] || [ "$kind" = desktop ]; } && [ "$(jq length <<< "$targets")" -eq 0 ]; then
                         problem "$piece: the flake lists no release targets for $systems"
                       fi
                       # Each target is one job and one archive, so one system builds it.
@@ -443,8 +515,8 @@ jobs:
                       done <<< "$twice"
                     fi
 
-                    planned=$(jq -c --argjson i "$index" --argjson targets "$targets" --argjson starts "$starts" \
-                      '.[$i].targets = $targets | .[$i].starts = $starts' <<< "$planned")
+                    planned=$(jq -c --argjson i "$index" --argjson targets "$targets" --argjson windows "$windows" --argjson starts "$starts" \
+                      '.[$i].targets = $targets | .[$i].windows = $windows | .[$i].starts = $starts' <<< "$planned")
                   }
 
                   sha='^[0-9a-f]{40}([0-9a-f]{24})?$'
@@ -519,6 +591,7 @@ jobs:
             kind: ${{ matrix.kind }}
             package: ${{ matrix.package }}
             targets: ${{ toJSON(matrix.targets) }}
+            windows: ${{ toJSON(matrix.windows) }}
             starts: ${{ toJSON(matrix.starts) }}
             target_sha: ${{ inputs.target_sha }}
             nix_cache: ${{ inputs.nix_cache }}

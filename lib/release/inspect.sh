@@ -3,15 +3,17 @@
 #
 #   inspect <target> <prefix> <piece> <kind>
 #   inspect linux-x86_64 <prefix> <piece> desktop <glibc> <needed>
+#   inspect windows-x86_64 <prefix> <piece> desktop <needed>
 #
-# target  linux-x86_64, windows-x86_64, darwin-aarch64 or darwin-x86_64
+# target  linux-x86_64, windows-x86_64, darwin-aarch64, darwin-x86_64 or web
 # prefix  the directory to pack (a link to it is followed)
 # piece   the piece's name: the prefix must hold bin/<piece> (bin/<piece>.exe
 #         on Windows)
 # kind    the piece's kind: cli, backend, web, library, flake, unknown or
 #         desktop. Every kind but desktop is judged by the rules below.
 # glibc   a Linux desktop app's glibc floor, as 2.35 (`passthru.native.glibc`)
-# needed  the shared libraries its binary may name, separated by spaces
+# needed  the shared libraries a Linux desktop app's binary may name, or the
+#         DLLs a Windows one may import, separated by spaces
 #         (`passthru.native.needed`)
 #
 # By `file`'s reading, each regular file is:
@@ -28,8 +30,8 @@
 # The prefix holds regular files and directories only.
 #
 # A desktop app is released for darwin-aarch64, as a sealed bundle in place
-# of bin/<piece>, and for linux-x86_64, as an install prefix around a binary
-# built outside Nix.
+# of bin/<piece>, for linux-x86_64 and windows-x86_64, as install prefixes
+# around a binary built outside Nix, and, a Bevy app, for web, its site.
 #
 # On darwin-aarch64 the prefix holds exactly one entry, <Title>.app, a
 # directory, whose:
@@ -61,22 +63,41 @@
 # above <glibc>, and every NEEDED library in <needed>. Every other file,
 # ELF files included, is judged as above.
 #
+# On windows-x86_64 the prefix holds bin/<piece>.exe, a PE32+ x86-64 program
+# with the Windows GUI subsystem (a desktop app opens no console window)
+# importing only DLLs in <needed> (compared without case), and no other PE
+# file. Every other file is judged as above.
+#
+# On web the prefix is a site: index.html, <piece>.js and <piece>_bg.wasm,
+# which begins with the WebAssembly magic, \0asm. It holds no ELF, Mach-O or
+# PE file, and no file names /nix/store anywhere in it, the wasm included.
+# Only a desktop app (a Bevy app) has this target.
+#
 # Exits 0 when the prefix passes, 1 listing every problem when it does not,
 # and 2 on bad arguments.
 
 usage() {
   echo "usage: ${0##*/} <target> <prefix> <piece> <kind>" >&2
   echo "       ${0##*/} linux-x86_64 <prefix> <piece> desktop <glibc> <needed>" >&2
+  echo "       ${0##*/} windows-x86_64 <prefix> <piece> desktop <needed>" >&2
   exit 2
 }
-# A Linux desktop app's glibc floor and allowed NEEDED libraries, the
-# latter as " <library> <library> … ".
+
+lower() {
+  tr '[:upper:]' '[:lower:]' <<< "$1"
+}
+
+# A Linux desktop app's glibc floor and allowed NEEDED libraries, or a
+# Windows one's allowed DLLs (lower case), the list as
+# " <library> <library> … ".
 floor=""
 allowed=()
 if [ $# -eq 6 ] && [ "$1" = linux-x86_64 ] && [ "$4" = desktop ]; then
   floor=$5
   read -r -a allowed <<< "$6"
-elif [ $# -ne 4 ] || { [ "$1" = linux-x86_64 ] && [ "$4" = desktop ]; }; then
+elif [ $# -eq 5 ] && [ "$1" = windows-x86_64 ] && [ "$4" = desktop ]; then
+  read -r -a allowed <<< "$(lower "$5")"
+elif [ $# -ne 4 ] || { [ "$4" = desktop ] && { [ "$1" = linux-x86_64 ] || [ "$1" = windows-x86_64 ]; }; }; then
   usage
 fi
 needed=" ${allowed[*]} "
@@ -91,18 +112,20 @@ refuse() {
 }
 
 case "$target" in
-  linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64) ;;
+  linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64 | web) ;;
   *) refuse "$target is not a release target forge knows" ;;
 esac
 case "$piece" in
   "" | */* | . | ..) refuse "'$piece' is not a piece name" ;;
 esac
 case "$kind" in
-  cli | backend | web | library | flake | unknown) ;;
+  cli | backend | web | library | flake | unknown)
+    [ "$target" != web ] || refuse "web is a desktop app's target (a Bevy app's site), not a $kind's"
+    ;;
   desktop)
     case "$target" in
-      darwin-aarch64 | linux-x86_64) ;;
-      *) refuse "forge releases a desktop app for darwin-aarch64 and linux-x86_64 only, not $target" ;;
+      darwin-aarch64 | linux-x86_64 | windows-x86_64 | web) ;;
+      *) refuse "forge releases a desktop app for darwin-aarch64, linux-x86_64, windows-x86_64 and web only, not $target" ;;
     esac
     ;;
   *) refuse "'$kind' is not a kind forge knows" ;;
@@ -110,6 +133,9 @@ esac
 if [ "$kind" = desktop ] && [ "$target" = linux-x86_64 ]; then
   [[ $floor =~ ^[0-9]+\.[0-9]+$ ]] || refuse "'$floor' is not a glibc version such as 2.35"
   [ ${#allowed[@]} -gt 0 ] || refuse "the list of libraries the binary may need is empty"
+fi
+if [ "$kind" = desktop ] && [ "$target" = windows-x86_64 ]; then
+  [ ${#allowed[@]} -gt 0 ] || refuse "the list of DLLs the .exe may import is empty"
 fi
 [ -d "$prefix" ] || refuse "$prefix is not a directory"
 
@@ -125,10 +151,6 @@ problem() {
 # The mingw runtime DLLs a Nix-built Windows binary can import, which no
 # Windows machine has unless the archive ships them.
 mingw_runtime=" libwinpthread-1.dll libgcc_s_seh-1.dll libgcc_s_dw2-1.dll libstdc++-6.dll libssp-0.dll libatomic-1.dll libgomp-1.dll libquadmath-0.dll "
-
-lower() {
-  tr '[:upper:]' '[:lower:]' <<< "$1"
-}
 
 # A desktop app's bundle, as `bundle` finds it: its path in the prefix, and
 # the LSMinimumSystemVersion its Mach-O files are held to. Each stays empty
@@ -266,16 +288,35 @@ bundle() {
   fi
 }
 
+# A Bevy app's site: its page, the glue and the wasm, which must be one.
+site() {
+  local path magic
+  for path in index.html "$piece.js" "${piece}_bg.wasm"; do
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+      problem "$path" "is missing; a web build's site holds its page, its glue and its wasm"
+    fi
+  done
+  path=${piece}_bg.wasm
+  if [ ! -L "$path" ] && [ -f "$path" ]; then
+    magic=$(head -c 4 -- "$path" | od -An -tx1 | tr -d ' \n')
+    if [ "$magic" != 0061736d ]; then
+      problem "$path" "does not begin with the WebAssembly magic (\\0asm)"
+    fi
+  fi
+}
+
 # The layout.
 if [ "$kind" = desktop ] && [ "$target" = darwin-aarch64 ]; then
   bundle
+elif [ "$target" = web ]; then
+  site
 else
   binary=bin/$piece
   [ "$target" = windows-x86_64 ] && binary=bin/$piece.exe
   if [ -L "$binary" ] || [ ! -f "$binary" ]; then
     problem "$binary" "is missing; the prefix must hold the piece's binary"
   fi
-  if [ "$kind" = desktop ]; then
+  if [ "$kind" = desktop ] && [ "$target" = linux-x86_64 ]; then
     for path in "share/applications/$piece.desktop" "share/icons/hicolor/512x512/apps/$piece.png"; do
       if [ -L "$path" ] || [ ! -f "$path" ]; then
         problem "$path" "is missing; a desktop app's prefix holds its launcher entry and its icon"
@@ -326,7 +367,7 @@ elf() {
 # glibc and the window libraries: dynamic, but loading nothing from Nix and
 # nothing newer than the floor.
 linked() {
-  local path=$1 header programs dynamic versions interpreter="" line library highest stored count
+  local path=$1 header programs dynamic versions interpreter="" line library libraries highest stored count
   if ! header=$(readelf -hW -- "$path" 2>&1) \
     || ! programs=$(readelf -lW -- "$path" 2>&1) \
     || ! dynamic=$(readelf -dW -- "$path" 2>&1) \
@@ -353,13 +394,15 @@ linked() {
   while IFS= read -r line; do
     problem "$path" "has a run path ($(awk '{ print $2 }' <<< "$line" | tr -d '()') $(awk -F'[][]' '{ print $2 }' <<< "$line")); its libraries come from the system's own"
   done < <(grep -E '\((RUNPATH|RPATH)\)' <<< "$dynamic" || true)
+  libraries=$(awk -F'[][]' '/\(NEEDED\)/ { print $2 }' <<< "$dynamic")
+  echo "$path needs: $(paste -s -d ' ' - <<< "$libraries")"
   while IFS= read -r library; do
     [ -n "$library" ] || continue
     case "$needed" in
       *" $library "*) ;;
       *) problem "$path" "needs $library, which is not one of the libraries it may need:${needed% }" ;;
     esac
-  done < <(awk -F'[][]' '/\(NEEDED\)/ { print $2 }' <<< "$dynamic")
+  done <<< "$libraries"
   # The newest glibc symbol version it asks for, from the version needs.
   highest=$(awk '/^Version needs section/ { needs = 1; next } /^Version (definition|symbols) section/ { needs = 0 } needs { for (i = 1; i <= NF; i++) if ($i ~ /^GLIBC_[0-9]+(\.[0-9]+)+$/) print substr($i, 7) }' <<< "$versions" | sort -V | tail -n 1)
   if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$floor" "$highest" | sort -V | tail -n 1)" != "$floor" ]; then
@@ -447,9 +490,13 @@ macho() {
 }
 
 pe() {
-  local path=$1 description=$2 imports dll
+  local path=$1 description=$2 imports dll dlls subsystem
   if [ "$target" != windows-x86_64 ]; then
     problem "$path" "is a PE file; only the windows-x86_64 archive may hold one"
+    return
+  fi
+  if [ "$kind" = desktop ] && [ "$path" != "bin/$piece.exe" ]; then
+    problem "$path" "is a PE file; a desktop app's archive holds bin/$piece.exe and no other"
     return
   fi
   case "$description" in
@@ -463,6 +510,23 @@ pe() {
     problem "$path" "objdump cannot read it"
     return
   fi
+  dlls=$(awk '/DLL Name:/ { print $3 }' <<< "$imports")
+  # A desktop app's .exe: a GUI program importing only what Windows ships.
+  if [ "$kind" = desktop ]; then
+    subsystem=$(awk '$1 == "Subsystem" { $1 = ""; $2 = ""; print substr($0, 3) }' <<< "$imports")
+    if [ "$subsystem" != "(Windows GUI)" ]; then
+      problem "$path" "has the subsystem ${subsystem:-none}, not (Windows GUI); a desktop app opens no console window"
+    fi
+    echo "$path imports: $(paste -s -d ' ' - <<< "$dlls")"
+    while IFS= read -r dll; do
+      [ -n "$dll" ] || continue
+      case "$needed" in
+        *" $(lower "$dll") "*) ;;
+        *) problem "$path" "imports $dll, which is not one of the DLLs it may import:${needed% }" ;;
+      esac
+    done <<< "$dlls"
+    return
+  fi
   while IFS= read -r dll; do
     [ -n "$dll" ] || continue
     case "$mingw_runtime" in
@@ -473,11 +537,20 @@ pe() {
         fi
         ;;
     esac
-  done < <(awk '/DLL Name:/ { print $3 }' <<< "$imports")
+  done <<< "$dlls"
 }
 
 other() {
-  local path=$1 first lines
+  local path=$1 first lines count
+  # A site's files are served to a browser: none names the store, the
+  # wasm's panic locations included.
+  if [ "$target" = web ]; then
+    count=$(LC_ALL=C grep -caF /nix/store -- "$path" || true)
+    if [ "$count" -gt 0 ]; then
+      problem "$path" "names /nix/store ($count line(s)); a site's files name no store path"
+    fi
+    return
+  fi
   first=$(head -c 2 -- "$path" | tr -d '\0')
   if [ "$first" = '#!' ]; then
     first=$(head -n 1 -- "$path")
