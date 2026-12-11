@@ -224,14 +224,17 @@ let
           binary = null;
           native = parts.linuxNative // {
             inherit cargoArgs profile failures;
-            # Bevy's build packages on Ubuntu, and those a run needs:
-            # ALSA and udev are linked, as is Wayland's client; X11,
-            # xkbcommon and Vulkan are opened by name.
+            # Bevy's build packages on Ubuntu 22.04, and those a run
+            # needs, as a release of a Bevy 0.20 app with 2D and audio
+            # measures them: ALSA, udev and Wayland's client are linked
+            # (the binary's NEEDED), so their development packages are
+            # the build's; X11, xkbcommon and Vulkan are opened by name,
+            # and the running app loads these packages' libraries (and
+            # their dependencies, which apt installs with them).
             packages = [
               "libasound2-dev"
               "libudev-dev"
               "libwayland-dev"
-              "libxkbcommon-dev"
             ];
             runtime = [
               "libasound2"
@@ -243,7 +246,6 @@ let
               "libx11-xcb1"
               "libxcursor1"
               "libxi6"
-              "libxrandr2"
               "libvulkan1"
             ];
             # The shared libraries the binary may name.
