@@ -58,6 +58,11 @@ on:
                 required: false
                 type: string
                 default: ''
+            windows_runner:
+                description: "The runner label for a desktop app's Windows compile and start. Empty: the runner its target names (windows-2025)"
+                required: false
+                type: string
+                default: ''
             free_runner_disk:
                 description: "`true` to delete the Linux runner's preinstalled toolchains before building, for a large build on a runner with little free disk (GitHub's ~14 GB). Anything else: no"
                 required: false
@@ -112,6 +117,7 @@ jobs:
                   NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
                   LINUX_RUNNER: ${{ inputs.linux_runner }}
                   MACOS_RUNNER: ${{ inputs.macos_runner }}
+                  WINDOWS_RUNNER: ${{ inputs.windows_runner }}
               run: |
                   # Check every release `np release` dispatched against the commit it pinned, find
                   # each piece's release targets, and hand the checked list to the piece jobs.
@@ -395,8 +401,9 @@ jobs:
                   # `panicked at` when it names none):
                   # - `os` `linux` (the default): it builds on the runner `native.runner` names,
                   #   whatever `linux_runner` is, since that runner's glibc is the binary's floor;
-                  # - `os` `windows`: its `.exe` is compiled on `native.runner` with rustup at the
-                  #   release of `native.toolchain` (`windows` gives the release and the commit hash
+                  # - `os` `windows`: its `.exe` is compiled on `native.runner` (or `windows_runner`,
+                  #   when set; it starts there too) with rustup at the release of
+                  #   `native.toolchain` (`windows` gives the release and the commit hash
                   #   `rustc -vV` reports, which that job checks), and the target's prefix is built
                   #   on its system's runner, which places the `.exe`.
                   plan_targets() {
@@ -458,6 +465,9 @@ jobs:
                             problem "$piece: the flake's $system passthru.native gives no runner name, no list of run-time packages, an os other than linux or windows, or failures that are not a list of strings: $natives"
                             continue
                           fi
+                          # `windows_runner`, when set, takes a Windows native's compile and start.
+                          natives=$(jq -c --arg runner "${WINDOWS_RUNNER:-}" \
+                            'map_values(if . != null and .os == "windows" and $runner != "" then .runner = $runner else . end)' <<< "$natives")
                           entries=$(jq -c --argjson natives "$natives" 'map(if $natives[.target].os == "linux" then .runner = $natives[.target].runner else . end)' <<< "$entries")
                           starts=$(jq -c --argjson natives "$natives" --argjson entries "$entries" '
                             . + [$entries[] | select($natives[.target]) | $natives[.target] as $native
@@ -495,8 +505,8 @@ jobs:
                               problem "$piece: $target's toolchain is not a stable release with a commit hash (rustc -vV: $(paste -s -d ' ' - <<< "$about"))"
                               continue
                             fi
-                            windows=$(jq -c --argjson compile "$compile" --arg target "$target" --arg release "$release" --arg commit "$commit" \
-                              '. + [$compile + {target: $target, release: $release, commit: $commit}]' <<< "$windows")
+                            windows=$(jq -c --argjson compile "$compile" --argjson natives "$natives" --arg target "$target" --arg release "$release" --arg commit "$commit" \
+                              '. + [$compile + {target: $target, runner: $natives[$target].runner, release: $release, commit: $commit}]' <<< "$windows")
                           done <<< "$(jq -r 'to_entries[] | select(.value != null and .value.os == "windows") | .key' <<< "$natives")"
                         fi
                         targets=$(jq -c --argjson entries "$entries" '. + $entries' <<< "$targets")

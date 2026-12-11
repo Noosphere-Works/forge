@@ -345,7 +345,7 @@ cargo's arguments after `--package <piece>` are the target's `native.cargoArgs` 
 
 Every start, of a bundle or of an archive on a fresh runner, runs the app with `NO_COLOR=1`, so its output is plain text, and fails on a line holding one of the target's failure patterns: `native.failures` for an archive, `passthru.failures` for a bundle, `panicked at` when the target names none. A Bevy app's are `panicked at` and ` ERROR `, a line Bevy logs at that level, as a missing asset is; so the asset layout is proven on every platform.
 
-On `windows-x86_64` a desktop app's `.exe` is compiled where Windows builds it, by the `windows` job, on the runner its `passthru.native.runner` names (`windows-2025`, which has no Nix). `plan` builds `native.toolchain` and reads its release and commit hash from `rustc -vV`; the job installs that release with rustup and fails unless the runner's `rustc -vV` reports the same commit hash. It then runs
+On `windows-x86_64` a desktop app's `.exe` is compiled where Windows builds it, by the `windows` job, on the runner its `passthru.native.runner` names (`windows-2025`, which has no Nix), or on `windows_runner` when the caller sets it. `plan` builds `native.toolchain` and reads its release and commit hash from `rustc -vV`; the job installs that release with rustup and fails unless the runner's `rustc -vV` reports the same commit hash. It then runs
 
 ```sh
 RUSTFLAGS="<native.rustflags>" cargo +<release> build --locked --target <native.triple> --package <piece> <native.cargoArgs>
@@ -410,10 +410,10 @@ A project can also give the release and image jobs its own binary cache and runn
 | `NP_NIX_CACHE_PUBLIC_KEY` | variable | The cache's public key, `<name>:<base64>` (from `nix key convert-secret-to-public`) |
 | `NP_NIX_CACHE_ACCESS_KEY_ID`, `NP_NIX_CACHE_SECRET_ACCESS_KEY` | secrets | A token that may read and write that bucket only |
 | `NP_NIX_CACHE_SIGNING_KEY` | secret | The secret key every uploaded path is signed with (`nix key generate-secret --key-name <name>`) |
-| `NP_LINUX_RUNNER`, `NP_MACOS_RUNNER` | variables | Runner labels, e.g. `blacksmith-8vcpu-ubuntu-2404`; empty means `ubuntu-latest` and `macos-15`. A desktop app's `linux-x86_64` build and start run on the runner its target names (`ubuntu-22.04`) instead, since that runner's glibc is the floor |
+| `NP_LINUX_RUNNER`, `NP_MACOS_RUNNER`, `NP_WINDOWS_RUNNER` | variables | Runner labels, e.g. `blacksmith-8vcpu-ubuntu-2404`; empty means `ubuntu-latest` and `macos-15`, and for a desktop app's Windows compile and start the runner its target names (`windows-2025`). A desktop app's `linux-x86_64` build and start run on the runner its target names (`ubuntu-22.04`) whatever `NP_LINUX_RUNNER` is, since that runner's glibc is the floor |
 | `NP_FREE_RUNNER_DISK` | variable | `true` to delete the Linux runner's preinstalled toolchains first, for a large build on GitHub's runner (about 14 GB free); otherwise skipped |
 
-np's emitted `release.yml` passes the variables to `release.yml` (`nix_cache`, `nix_cache_public_key`, `linux_runner`, `macos_runner`, `free_runner_disk`) with `secrets: inherit`, and its `image.yml` reads them itself. With the cache set, the jobs read it; with the two token secrets too, the Nix daemon reads it with that token; with the signing key as well, a post-build hook signs and uploads every path a job builds, the compiled dependencies included, compressed with zstd. Set the variables and secrets at the organisation to share one cache across its repositories; Nix never deletes from the bucket, so give it an expiry rule.
+np's emitted `release.yml` passes the variables to `release.yml` (`nix_cache`, `nix_cache_public_key`, `linux_runner`, `macos_runner`, `windows_runner`, `free_runner_disk`) with `secrets: inherit`, and its `image.yml` reads them itself. With the cache set, the jobs read it; with the two token secrets too, the Nix daemon reads it with that token; with the signing key as well, a post-build hook signs and uploads every path a job builds, the compiled dependencies included, compressed with zstd. Set the variables and secrets at the organisation to share one cache across its repositories; Nix never deletes from the bucket, so give it an expiry rule.
 
 ## License
 
