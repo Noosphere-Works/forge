@@ -96,8 +96,11 @@ on:
 permissions:
     contents: read
 
+# Every job is named by its piece, so the run's sidebar tells the pieces apart; a
+# matrix job skipped before its matrix is expanded is named without its target.
 jobs:
     build:
+        name: ${{ inputs.piece }} · build
         runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
         steps:
             # Opt-in (`free_runner_disk: 'true'`): crane's dependency build for a large
@@ -214,7 +217,7 @@ jobs:
     # checksums hold; a private git dependency is read through `NP_GIT_TOKEN` with cargo's
     # git CLI. `binary` places the `.exe` in the target's prefix, inspects and packs it.
     windows:
-        name: compile ${{ matrix.target }}
+        name: ${{ inputs.piece }} · compile${{ matrix.target && format(' {0}', matrix.target) || '' }}
         if: fromJSON(inputs.windows)[0] != null
         strategy:
             fail-fast: false
@@ -295,7 +298,7 @@ jobs:
                   if-no-files-found: error
 
     binary:
-        name: ${{ matrix.target }}
+        name: ${{ inputs.piece }}${{ matrix.target && format(' · {0}', matrix.target) || ' · targets' }}
         # After a desktop app's Windows compile, or with it skipped for every other piece.
         needs: windows
         if: ${{ !cancelled() && fromJSON(inputs.targets)[0] != null && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
@@ -686,7 +689,7 @@ jobs:
     # GPU serves with WARP) with `PATH` cut to Windows' own folders, its output redirected to
     # files; 20 s later it must still be running. Then it is stopped.
     start:
-        name: start ${{ matrix.target }}
+        name: ${{ inputs.piece }} · start${{ matrix.target && format(' {0}', matrix.target) || '' }}
         needs: binary
         # `binary` waits for `windows`, which is skipped for most pieces, so the default
         # condition (every job before succeeded) would skip this one too.
@@ -838,6 +841,7 @@ jobs:
                   Write-Output "${env:PIECE}: bin\$env:PIECE.exe was running 20 s after it started"
 
     publish:
+        name: ${{ inputs.piece }} · publish
         needs: [build, binary, start]
         # A piece with targets publishes once every target's binary is packed and every
         # archive `start` starts has started; one with none once it built, with the binary
