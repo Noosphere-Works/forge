@@ -99,6 +99,23 @@
                 [ "$version" = "3.2.0" ] || { echo "supabase --version printed: $version" >&2; exit 1; }
                 touch $out
               '';
+
+            # `release.yml`'s route table against its outputs, its caller
+            # jobs and the per-piece workflows (`.github/release-routes.sh`):
+            # GitHub drops a route `plan` writes but nothing declares and
+            # calls, without an error.
+            release-routes =
+              pkgs.runCommand "release-routes"
+                {
+                  nativeBuildInputs = [
+                    pkgs.yq-go
+                    pkgs.jq
+                  ];
+                }
+                ''
+                  bash ${./.github/release-routes.sh} ${./.github}
+                  touch $out
+                '';
           };
 
           formatter = pkgs.nixfmt;

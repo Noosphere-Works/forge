@@ -1,5 +1,6 @@
-# What the release workflow (`release-piece.yml`) runs from the forge a
-# project's flake pins, so a check that changes moves with forge's input.
+# What the per-piece release workflows' `binary` job
+# (`.github/actions/release-binary`) runs from the forge a project's flake
+# pins, so a check that changes moves with forge's input.
 {
   # `inspect { pkgs }`: the program that judges a release target's install
   # prefix before it is packed (`inspect <target> <prefix> <piece> <kind>`):
