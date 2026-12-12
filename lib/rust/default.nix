@@ -428,8 +428,9 @@ in
       # libraries through pkg-config; a gpui window opens Wayland, the
       # Vulkan loader and libglvnd by name, a Bevy window Bevy's own list
       # (its Nix instructions: the Vulkan loader, X11, xkbcommon, Wayland
-      # and ALSA with its plugins), and the loader reads one driver: Mesa's
-      # lavapipe from nixpkgs, never a host's.
+      # and ALSA with its plugins). A window people run reads the host's GPU
+      # drivers and nixpkgs' Mesa, lavapipe the fallback; tests read
+      # lavapipe alone.
       #
       # The run path is linked into the binaries (DT_RUNPATH), as nixpkgs
       # does for programs that `dlopen` their libraries, and never put on
@@ -446,6 +447,21 @@ in
             buildInputs = [ ];
             libraries = [ ];
           };
+          # Mesa's lavapipe manifest, the CPU's Vulkan driver.
+          lavapipe = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json";
+          # Every Vulkan driver manifest of nixpkgs' Mesa but PowerVR's, the
+          # one whose device enumeration fails, and logs a loader error, on
+          # a machine without its device. Lavapipe must be among them.
+          mesaVulkanDrivers = pkgs.runCommandLocal "mesa-vulkan-drivers" { } ''
+            mkdir -p "$out"
+            for manifest in ${pkgs.mesa}/share/vulkan/icd.d/*.json; do
+              case "''${manifest##*/}" in
+                powervr_mesa_icd.*) ;;
+                *) ln -s "$manifest" "$out/" ;;
+              esac
+            done
+            test -e "$out/${baseNameOf lavapipe}"
+          '';
         in
         {
           aarch64-darwin = {
@@ -454,6 +470,7 @@ in
               bevy = none;
             };
             runEnvironment = _libraries: { };
+            testEnvironment = _libraries: { };
             runPath = _libraries: "";
             linkRunPath = _libraries: [ ];
           };
@@ -492,15 +509,27 @@ in
                 ];
               };
             };
-            # Lavapipe's manifest alone, as nixpkgs' `mesa.llvmpipeHook`
-            # names it, so the loader tries no other Mesa driver (PowerVR's
-            # logs loader errors where it has no device). The loader takes
-            # its driver list only from the environment or from paths every
-            # Vulkan program reads, so unlike the run path this also reaches
-            # the programs a window process or test starts: a host Vulkan
-            # program among them would load the store's lavapipe.
+            # A window people run (`np up`, `cargo run`) offers the loader
+            # nixpkgs' Mesa drivers and the host's (NixOS's
+            # `/run/opengl-driver`, such as NVIDIA's), so it draws on the
+            # host's GPU, and on Mesa's lavapipe, the CPU, where there is
+            # none. PowerVR's is left out: on a machine without its device
+            # it logs loader errors.
+            #
+            # Tests read lavapipe's manifest alone, as nixpkgs'
+            # `mesa.llvmpipeHook` names it, so a test that draws runs the same
+            # driver on every host, GPU or not, and the loader tries no other.
+            #
+            # The loader takes its driver list only from the environment or
+            # from paths every Vulkan program reads, so unlike the run path
+            # either value also reaches the programs a window process or a
+            # test starts: a host Vulkan program among them would load the
+            # store's drivers.
             runEnvironment = _libraries: {
-              VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json";
+              VK_DRIVER_FILES = "${mesaVulkanDrivers}:/run/opengl-driver/share/vulkan/icd.d";
+            };
+            testEnvironment = _libraries: {
+              VK_DRIVER_FILES = lavapipe;
             };
             runPath = pkgs.lib.makeLibraryPath;
             # A setup hook for the dev shell: every binary cargo links there
@@ -521,7 +550,7 @@ in
           };
         }
         .${system}
-          or (throw "forge rust.workspace: a desktop app builds on aarch64-darwin and x86_64-linux, so `window.devInputs`, `window.runEnvironment` and `window.engines` have nothing for ${system}");
+          or (throw "forge rust.workspace: a desktop app builds on aarch64-darwin and x86_64-linux, so `window.devInputs`, `window.runEnvironment`, `window.testEnvironment` and `window.engines` have nothing for ${system}");
       # What the windows of `engines` need together: each list the union of
       # theirs in order, each entry once.
       windowInputs =
@@ -534,6 +563,7 @@ in
           nativeBuildInputs = union "nativeBuildInputs";
           buildInputs = union "buildInputs";
           runEnvironment = windowPlatform.runEnvironment (union "libraries");
+          testEnvironment = windowPlatform.testEnvironment (union "libraries");
           runPath = windowPlatform.runPath (union "libraries");
           linkRunPath = windowPlatform.linkRunPath (union "libraries");
         };
@@ -694,8 +724,9 @@ in
         }
       );
       # The desktop apps and what their windows need, for a project's dev
-      # shell to take: `inputsFrom = [ window.devInputs ]`, and
-      # `window.runEnvironment` given to window processes alone.
+      # shell to take: `inputsFrom = [ window.devInputs ]`,
+      # `window.runEnvironment` given to window processes people run alone,
+      # and `window.testEnvironment` to tests alone.
       window = {
         members = desktopMembers;
         # A shell used only to carry the inputs: never entered or built.
@@ -706,7 +737,7 @@ in
           nativeBuildInputs = carriedWindow.nativeBuildInputs ++ carriedWindow.linkRunPath;
           inherit (carriedWindow) buildInputs;
         };
-        inherit (carriedWindow) runEnvironment;
+        inherit (carriedWindow) runEnvironment testEnvironment;
         # Each engine's own set, whatever the workspace holds: `rust.desktop`
         # builds a gpui app with gpui's alone.
         engines =
