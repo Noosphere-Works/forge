@@ -139,9 +139,10 @@ jobs:
                   # Reads TARGET_SHA (the commit to release), RELEASES (a JSON array of
                   # {piece, tag, note, kind, package, version}) and NP_GIT_TOKEN; writes
                   # `releases=<json>` to GITHUB_OUTPUT, each release with `targets` added: a
-                  # JSON array of {target, system, runner}, empty for a piece whose flake lists
-                  # none; `windows`: a JSON array of {target, runner, triple, rustflags,
-                  # cargoArgs, profile, release, commit}, the desktop app binaries compiled on a
+                  # JSON array of {target, system, runner, label}, empty for a piece whose flake
+                  # lists none, `label` naming the steps its `binary` job takes; `windows`: a
+                  # JSON array of {target, runner, triple, rustflags, cargoArgs, profile, release,
+                  # commit}, the desktop app binaries compiled on a
                   # Windows runner with rustup, empty for any other piece; and `starts`: a JSON
                   # array of {target, runner, runtime, os, failures}, the desktop app archives
                   # started on a fresh runner, empty for any other piece. Every problem is
@@ -557,6 +558,18 @@ jobs:
                       elif { [ "$kind" = cli ] || [ "$kind" = desktop ]; } && [ "$(jq length <<< "$targets")" -eq 0 ]; then
                         problem "$piece: the flake lists no release targets for $systems"
                       fi
+                      # Each target's `label` names the steps its `binary` job takes, for the job's
+                      # name, as emoji: 🏗️ builds, 📦 inspects and packs, 🏁 starts. A target whose
+                      # binary `windows` compiled is placed, inspected and packed there (📦); a
+                      # desktop app's darwin-aarch64 bundle is built, packed and started there
+                      # (🏗️📦🏁); every other target is built, inspected and packed there (🏗️📦).
+                      targets=$(jq -c --argjson windows "$windows" --arg kind "$kind" '
+                        map(. as $entry | .label = (
+                          if any($windows[]; .target == $entry.target) then "📦"
+                          elif $kind == "desktop" and .target == "darwin-aarch64" then "🏗️📦🏁"
+                          else "🏗️📦"
+                          end))
+                      ' <<< "$targets")
                       # Each target is one job and one archive, so one system builds it.
                       twice=$(jq -r 'group_by(.target)[] | select(length > 1) | .[0].target' <<< "$targets")
                       while read -r target; do

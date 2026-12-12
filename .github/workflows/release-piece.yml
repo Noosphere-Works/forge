@@ -45,7 +45,7 @@ on:
                 required: true
                 type: string
             targets:
-                description: The release targets `plan` found in the flake, as JSON (`[]` when it lists none)
+                description: "The release targets `plan` found in the flake, as JSON: {target, system, runner, label} (`[]` when it lists none)"
                 required: true
                 type: string
             windows:
@@ -96,11 +96,16 @@ on:
 permissions:
     contents: read
 
-# Every job is named by its piece, so the run's sidebar tells the pieces apart; a
-# matrix job skipped before its matrix is expanded is named without its target.
+# Every job is named `<piece> · <target> · <steps>` (`build` and `publish`, which serve the
+# whole piece, `<piece> · <steps>`), so the run's sidebar tells the pieces apart and each
+# target's jobs read together. The steps are emoji, in this order: 🏗️ builds or compiles,
+# 📦 inspects and packs, 🏁 starts, 📢 publishes. A `binary` job's steps are the `label`
+# `plan` gave its target.
+# GitHub does not evaluate a skipped job's name, so a piece with no Windows compile or no
+# start shows those jobs' names as written here.
 jobs:
     build:
-        name: ${{ inputs.piece }} · build
+        name: ${{ inputs.piece }} · 🏗️
         runs-on: ${{ inputs.linux_runner }}
         steps:
             # Opt-in (`free_runner_disk: 'true'`): crane's dependency build for a large
@@ -217,7 +222,7 @@ jobs:
     # checksums hold; a private git dependency is read through `NP_GIT_TOKEN` with cargo's
     # git CLI. `binary` places the `.exe` in the target's prefix, inspects and packs it.
     windows:
-        name: ${{ inputs.piece }} · compile${{ matrix.target && format(' {0}', matrix.target) || '' }}
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · 🏗️
         if: fromJSON(inputs.windows)[0] != null
         strategy:
             fail-fast: false
@@ -298,7 +303,7 @@ jobs:
                   if-no-files-found: error
 
     binary:
-        name: ${{ inputs.piece }}${{ matrix.target && format(' · {0}', matrix.target) || ' · targets' }}
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · ${{ matrix.label }}
         # After a desktop app's Windows compile, or with it skipped for every other piece.
         needs: windows
         if: ${{ !cancelled() && fromJSON(inputs.targets)[0] != null && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
@@ -697,7 +702,7 @@ jobs:
     # GPU serves with WARP) with `PATH` cut to Windows' own folders, its output redirected to
     # files; 20 s later it must still be running. Then it is stopped.
     start:
-        name: ${{ inputs.piece }} · start${{ matrix.target && format(' {0}', matrix.target) || '' }}
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · 🏁
         needs: binary
         # `binary` waits for `windows`, which is skipped for most pieces, so the default
         # condition (every job before succeeded) would skip this one too.
@@ -849,7 +854,7 @@ jobs:
                   Write-Output "${env:PIECE}: bin\$env:PIECE.exe was running 20 s after it started"
 
     publish:
-        name: ${{ inputs.piece }} · publish
+        name: ${{ inputs.piece }} · 📢
         needs: [build, binary, start]
         # A piece with targets publishes once every target's binary is packed and every
         # archive `start` starts has started; one with none once it built, with the binary
@@ -885,7 +890,7 @@ jobs:
                   # is refused, never replaced.
                   #
                   # Reads PIECE, TAG, NOTE, KIND, TARGET_SHA, TARGETS (the JSON array of
-                  # {target, system, runner} `plan` found), ASSETS (the directory holding the
+                  # {target, system, runner, label} `plan` found), ASSETS (the directory holding the
                   # archives; absent for a piece with no targets) and GH_TOKEN. A piece publishes
                   # one archive, `<piece>-<target>.tar.gz`, per listed target, and nothing else;
                   # a CLI or a desktop app lists at least one.
@@ -917,7 +922,7 @@ jobs:
                     else error("malformed")
                     end
                   ' <<< "$TARGETS" 2> /dev/null); then
-                    fail "TARGETS must be a JSON array of {target, system, runner}, not: $TARGETS"
+                    fail "TARGETS must be a JSON array of {target, system, runner, label}, not: $TARGETS"
                   fi
                   if [ "$KIND" = cli ] && [ -z "$listed" ]; then
                     fail "a CLI release needs its archives, and TARGETS lists no target"
