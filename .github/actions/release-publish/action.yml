@@ -1,0 +1,120 @@
+# The `publish` job's steps: create the piece's GitHub release once every job it needs
+# passed, with the archives its target jobs packed; a piece with no targets publishes with
+# no assets. The job has checked out the project at the commit to release, keeping the
+# credentials for `origin`; it runs no project code.
+name: Release publish
+description: Publish a piece's GitHub release with its archives
+
+inputs:
+    piece:
+        description: The piece's name
+        required: true
+    tag:
+        description: The release tag
+        required: true
+    note:
+        description: The release note, relative to the project root
+        required: true
+    kind:
+        description: cli, desktop, backend, web, library, flake or unknown
+        required: true
+    targets:
+        description: "The release targets `plan` found, as JSON: {target, system, runner, label} (`[]` for none)"
+        required: true
+    target_sha:
+        description: The commit to release
+        required: true
+    token:
+        description: The run's GITHUB_TOKEN, which may write the repository's contents
+        required: true
+
+runs:
+    using: composite
+    steps:
+        - uses: actions/download-artifact@v4
+          if: fromJSON(inputs.targets)[0] != null
+          with:
+              pattern: ${{ inputs.tag }}-*
+              merge-multiple: true
+              path: ${{ runner.temp }}/assets
+        - name: Publish the GitHub release
+          shell: bash
+          env:
+              PIECE: ${{ inputs.piece }}
+              TAG: ${{ inputs.tag }}
+              NOTE: ${{ inputs.note }}
+              KIND: ${{ inputs.kind }}
+              TARGETS: ${{ inputs.targets }}
+              TARGET_SHA: ${{ inputs.target_sha }}
+              ASSETS: ${{ runner.temp }}/assets
+              GH_TOKEN: ${{ inputs.token }}
+          run: |
+              # Publish a piece's GitHub release at the pinned commit, with the archives its
+              # target jobs packed. A release is published once: an existing tag or release
+              # is refused, never replaced.
+              #
+              # Reads PIECE, TAG, NOTE, KIND, TARGET_SHA, TARGETS (the JSON array of
+              # {target, system, runner, label} `plan` found), ASSETS (the directory holding the
+              # archives; absent for a piece with no targets) and GH_TOKEN. A piece publishes
+              # one archive, `<piece>-<target>.tar.gz`, per listed target, and nothing else;
+              # a CLI or a desktop app lists at least one.
+              set -euo pipefail
+
+              fail() {
+                echo "$PIECE: $*" >&2
+                exit 1
+              }
+
+              tagged=$(git ls-remote --tags origin "refs/tags/$TAG")
+              if [ -n "$tagged" ]; then
+                fail "tag $TAG already exists on origin"
+              fi
+              if gh release view "$TAG" --json tagName > /dev/null 2>&1; then
+                fail "release $TAG already exists"
+              fi
+              if [ ! -f "$NOTE" ]; then
+                fail "$NOTE is missing at $TARGET_SHA"
+              fi
+              archives=()
+              if [ -d "$ASSETS" ]; then
+                shopt -s nullglob
+                archives=("$ASSETS"/*)
+              fi
+              if ! listed=$(jq -r '
+                if type == "array" and all(.[]; type == "object" and (.target | type == "string"))
+                then .[].target
+                else error("malformed")
+                end
+              ' <<< "$TARGETS" 2> /dev/null); then
+                fail "TARGETS must be a JSON array of {target, system, runner, label}, not: $TARGETS"
+              fi
+              if [ "$KIND" = cli ] && [ -z "$listed" ]; then
+                fail "a CLI release needs its archives, and TARGETS lists no target"
+              fi
+              if [ "$KIND" = desktop ] && [ -z "$listed" ]; then
+                fail "a desktop app's release needs its archives, and TARGETS lists no target"
+              fi
+
+              expected=" " missing=""
+              while read -r target; do
+                [ -n "$target" ] || continue
+                archive="$PIECE-$target.tar.gz"
+                expected+="$archive "
+                [ -f "$ASSETS/$archive" ] || missing+=" $archive"
+              done <<< "$listed"
+              if [ -n "$missing" ]; then
+                fail "a release with targets needs an archive per target, and $ASSETS lacks$missing"
+              fi
+
+              unexpected=""
+              for archive in "${archives[@]}"; do
+                case "$expected" in
+                  *" ${archive##*/} "*) ;;
+                  *) unexpected+=" ${archive##*/}" ;;
+                esac
+              done
+              if [ -n "$unexpected" ]; then
+                fail "$ASSETS holds files for no listed target:$unexpected"
+              fi
+
+              gh release create "$TAG" --title "$TAG" --target "$TARGET_SHA" --notes-file "$NOTE" "${archives[@]}"

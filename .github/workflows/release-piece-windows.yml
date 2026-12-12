@@ -1,0 +1,225 @@
+# The release of a piece with a Windows compile (a Bevy app's), called by `release.yml`
+# for each piece `plan` routes here: `build` builds its package, the release's build gate;
+# `windows` compiles each Windows `.exe` with rustup at the flake's rustc; `binary` builds,
+# inspects and packs each target, placing the compiled `.exe` in its prefix; `start` starts
+# each archive `plan` lists in `starts`; `publish` creates its GitHub release with the
+# archives once every job passed.
+#
+# The jobs that run Nix or cargo on the project read the optional `NP_GIT_TOKEN` (see
+# `release.yml`) so they can fetch the private github.com repositories the project depends
+# on; `publish` does not receive it. Every runner is one `release.yml` gives: `build` and
+# `publish` run on `linux_runner`, the other jobs on the runner `plan` set for each entry.
+name: Release piece with a Windows compile
+
+on:
+    workflow_call:
+        # The same inputs for every per-piece workflow: the release `plan` checked and
+        # routed here, and the run's settings from `release.yml`.
+        inputs:
+            piece:
+                description: The piece's name
+                required: true
+                type: string
+            tag:
+                description: The release tag (`<piece>-vX.Y.Z`, or `vX.Y.Z` when it is the only releasable piece)
+                required: true
+                type: string
+            note:
+                description: The release note, relative to the project root
+                required: true
+                type: string
+            kind:
+                description: cli, desktop, backend, web, library, flake or unknown
+                required: true
+                type: string
+            package:
+                description: The piece's flake package (`packages.<system>.<package>`)
+                required: true
+                type: string
+            targets:
+                description: "The release targets `plan` found in the flake, as JSON: {target, system, runner, label} (`[]` when it lists none)"
+                required: true
+                type: string
+            windows:
+                description: "The binaries the `windows` job compiles, as JSON: {target, runner, triple, rustflags, cargoArgs, profile, release, commit} (`[]` for none)"
+                required: true
+                type: string
+            starts:
+                description: "The targets the `start` job starts on a fresh runner, as JSON: {target, runner, runtime, os, failures} (`[]` for none)"
+                required: true
+                type: string
+            target_sha:
+                description: The commit to release
+                required: true
+                type: string
+            nix_cache:
+                description: As in `release.yml`
+                required: false
+                type: string
+                default: ''
+            nix_cache_public_key:
+                description: As in `release.yml`
+                required: false
+                type: string
+                default: ''
+            linux_runner:
+                description: The runner label for the `build` and `publish` jobs
+                required: true
+                type: string
+            free_runner_disk:
+                description: As in `release.yml`
+                required: false
+                type: string
+                default: ''
+        secrets:
+            NP_GIT_TOKEN:
+                description: A fine-grained, read-only GitHub token (Contents) for the private github.com repositories the flake fetches, such as a cargo git dependency
+                required: false
+            NP_NIX_CACHE_ACCESS_KEY_ID:
+                description: As in `release.yml`
+                required: false
+            NP_NIX_CACHE_SECRET_ACCESS_KEY:
+                description: As in `release.yml`
+                required: false
+            NP_NIX_CACHE_SIGNING_KEY:
+                description: As in `release.yml`
+                required: false
+
+permissions:
+    contents: read
+
+# Every job is named `<piece> · <target> · <steps>` (`build` and `publish`, which serve the
+# whole piece, `<piece> · <steps>`), so the run's sidebar tells the pieces apart and each
+# target's jobs read together. The steps are emoji, in this order: 🏗️ builds or compiles,
+# 📦 inspects and packs, 🏁 starts, 📢 publishes. A `binary` job's steps are the `label`
+# `plan` gave its target. Each job checks out the project at the commit to release (but
+# `start`, which needs only an archive), then forge's composite actions, from this
+# repository at this workflow's own commit, and runs its action: the steps live there once.
+jobs:
+    # The piece's package: the release's build gate.
+    build:
+        name: ${{ inputs.piece }} · 🏗️
+        runs-on: ${{ inputs.linux_runner }}
+        steps:
+            - &project
+              uses: actions/checkout@v4
+              with:
+                  ref: ${{ inputs.target_sha }}
+                  persist-credentials: false
+            - &forge
+              name: Check out forge's release actions
+              uses: actions/checkout@v4
+              with:
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .forge-release
+                  sparse-checkout: .github/actions
+                  persist-credentials: false
+            - uses: ./.forge-release/.github/actions/release-build
+              with:
+                  package: ${{ inputs.package }}
+                  git_token: ${{ secrets.NP_GIT_TOKEN }}
+                  free_runner_disk: ${{ inputs.free_runner_disk }}
+                  nix_cache: ${{ inputs.nix_cache }}
+                  nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
+                  nix_cache_access_key_id: ${{ secrets.NP_NIX_CACHE_ACCESS_KEY_ID }}
+                  nix_cache_secret_access_key: ${{ secrets.NP_NIX_CACHE_SECRET_ACCESS_KEY }}
+                  nix_cache_signing_key: ${{ secrets.NP_NIX_CACHE_SIGNING_KEY }}
+
+    # A desktop app's Windows `.exe`, compiled on the caller's `windows_runner` (`plan` set it).
+    windows:
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · 🏗️
+        strategy:
+            fail-fast: false
+            matrix:
+                include: ${{ fromJSON(inputs.windows) }}
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - *project
+            - *forge
+            - uses: ./.forge-release/.github/actions/release-windows
+              with:
+                  piece: ${{ inputs.piece }}
+                  tag: ${{ inputs.tag }}
+                  target: ${{ matrix.target }}
+                  triple: ${{ matrix.triple }}
+                  rustflags: ${{ matrix.rustflags }}
+                  cargo_args: ${{ toJSON(matrix.cargoArgs) }}
+                  profile: ${{ matrix.profile }}
+                  release: ${{ matrix.release }}
+                  commit: ${{ matrix.commit }}
+                  git_token: ${{ secrets.NP_GIT_TOKEN }}
+
+    # Each release target, on its system's runner (`plan` set it), in parallel with the
+    # others: built, inspected and packed.
+    # After the Windows compile, whose `.exe` it places.
+    binary:
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · ${{ matrix.label }}
+        needs: windows
+        strategy:
+            fail-fast: false
+            matrix:
+                include: ${{ fromJSON(inputs.targets) }}
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - *project
+            - *forge
+            - uses: ./.forge-release/.github/actions/release-binary
+              with:
+                  piece: ${{ inputs.piece }}
+                  kind: ${{ inputs.kind }}
+                  tag: ${{ inputs.tag }}
+                  target: ${{ matrix.target }}
+                  system: ${{ matrix.system }}
+                  target_sha: ${{ inputs.target_sha }}
+                  git_token: ${{ secrets.NP_GIT_TOKEN }}
+                  free_runner_disk: ${{ inputs.free_runner_disk }}
+                  nix_cache: ${{ inputs.nix_cache }}
+                  nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
+                  nix_cache_access_key_id: ${{ secrets.NP_NIX_CACHE_ACCESS_KEY_ID }}
+                  nix_cache_secret_access_key: ${{ secrets.NP_NIX_CACHE_SECRET_ACCESS_KEY }}
+                  nix_cache_signing_key: ${{ secrets.NP_NIX_CACHE_SIGNING_KEY }}
+
+    # Each native archive `binary` does not start itself, on a fresh runner of the kind
+    # that built it (`plan` set it).
+    start:
+        name: ${{ inputs.piece }} · ${{ matrix.target }} · 🏁
+        needs: binary
+        strategy:
+            fail-fast: false
+            matrix:
+                include: ${{ fromJSON(inputs.starts) }}
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - *forge
+            - uses: ./.forge-release/.github/actions/release-start
+              with:
+                  piece: ${{ inputs.piece }}
+                  tag: ${{ inputs.tag }}
+                  target: ${{ matrix.target }}
+                  os: ${{ matrix.os }}
+                  runtime: ${{ matrix.runtime }}
+                  failures: ${{ toJSON(matrix.failures) }}
+
+    # The only job allowed to write: the GitHub release, once every other job passed.
+    publish:
+        name: ${{ inputs.piece }} · 📢
+        needs: [build, binary, start]
+        runs-on: ${{ inputs.linux_runner }}
+        permissions:
+            contents: write
+        steps:
+            # For the note and the remote: this job never runs project code.
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ inputs.target_sha }}
+            - *forge
+            - uses: ./.forge-release/.github/actions/release-publish
+              with:
+                  piece: ${{ inputs.piece }}
+                  tag: ${{ inputs.tag }}
+                  note: ${{ inputs.note }}
+                  kind: ${{ inputs.kind }}
+                  targets: ${{ inputs.targets }}
+                  target_sha: ${{ inputs.target_sha }}
+                  token: ${{ secrets.GITHUB_TOKEN }}

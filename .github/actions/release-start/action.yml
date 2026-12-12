@@ -1,0 +1,187 @@
+# The `start` job's steps: start a desktop app's Linux or Windows archive where nothing of
+# its build is installed, a fresh runner of the kind that built it (`plan`'s `starts`: the
+# caller's `linux_desktop_runner` or `windows_runner`), with colour off (NO_COLOR), so the
+# app's output is plain text. The start fails if a line of that output holds one of the
+# target's `failures` (`panicked at`, and for a Bevy app ` ERROR `, a line at Bevy's ERROR
+# level, as a missing asset is).
+#
+# On Linux (`os` `linux`) the runner is given only the apt packages the app needs at run
+# time (`native.runtime`) and the tools the check itself uses. The archive is installed as a
+# user would install it, into `~/.local`; `ldd` must find every library, and under
+# `xvfb-run`, on Mesa's software rendering, a visible window whose X11 class is the piece's
+# name (the window's app id, the launcher entry's `StartupWMClass`) must appear within 20 s.
+# The runner image already ships many run-time libraries, so a pass shows the listed
+# packages suffice there, not that the list is complete for a bare system; the job prints
+# the packages the libraries the app loaded come from.
+#
+# On Windows (`os` `windows`) the archive is unpacked into a fresh folder and
+# `bin\<piece>.exe` started on Direct3D 12 (`WGPU_BACKEND=dx12`, which a runner without a
+# GPU serves with WARP) with `PATH` cut to Windows' own folders, its output redirected to
+# files; 20 s later it must still be running. Then it is stopped.
+name: Release start
+description: Start a desktop app's archive on a fresh runner
+
+inputs:
+    piece:
+        description: The piece's name
+        required: true
+    tag:
+        description: The release tag
+        required: true
+    target:
+        description: The release target whose archive starts
+        required: true
+    os:
+        description: linux or windows
+        required: true
+    runtime:
+        description: The apt packages the app needs at run time, separated by spaces (Linux)
+        required: false
+        default: ''
+    failures:
+        description: The strings that fail the start, as a JSON array
+        required: true
+
+runs:
+    using: composite
+    steps:
+        - uses: actions/download-artifact@v4
+          with:
+              name: ${{ inputs.tag }}-${{ inputs.target }}
+              path: ${{ runner.temp }}/assets
+        - name: Start the app from its archive on Linux
+          if: inputs.os == 'linux'
+          shell: bash
+          env:
+              PIECE: ${{ inputs.piece }}
+              TARGET: ${{ inputs.target }}
+              RUNTIME: ${{ inputs.runtime }}
+              FAILURES: ${{ inputs.failures }}
+              ASSETS: ${{ runner.temp }}/assets
+          run: |
+              # Install `<piece>-<target>.tar.gz` into ~/.local on this fresh runner and
+              # start it once under Xvfb, finding its window by class.
+              #
+              # Reads PIECE, TARGET, RUNTIME (the apt packages the app needs at run time,
+              # separated by spaces), FAILURES (a JSON array of the strings that fail the
+              # start) and ASSETS (the directory holding the archive).
+              set -euo pipefail
+
+              fail() {
+                echo "$PIECE: $*" >&2
+                exit 1
+              }
+
+              for package in $RUNTIME; do
+                [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || fail "the run-time packages hold \"$package\", not an apt package name"
+              done
+              sudo apt-get update -q
+              # One word per package, checked above; the last four are the check's own.
+              # shellcheck disable=SC2086
+              sudo apt-get install -y -q --no-install-recommends $RUNTIME xvfb xauth mesa-vulkan-drivers xdotool
+
+              mkdir -p "$HOME/.local"
+              tar -xzf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$HOME/.local"
+              app="$HOME/.local/bin/$PIECE"
+              [ -x "$app" ] || fail "the archive installs no bin/$PIECE"
+              missing=$(ldd "$app" | grep 'not found' || true)
+              if [ -n "$missing" ]; then
+                fail "bin/$PIECE needs libraries the run-time packages do not install: $missing"
+              fi
+
+              # Inside the X server's session: start the app, wait up to 20 s for its
+              # window, note the libraries it has loaded, stop it. Exits 0 when the window
+              # appeared.
+              cat > "$RUNNER_TEMP/start.sh" <<'SH'
+              "$APP" > "$LOG" 2>&1 &
+              started=$!
+              window=""
+              for _ in $(seq 20); do
+                sleep 1
+                window=$(xdotool search --onlyvisible --class "^$CLASS\$" 2> /dev/null || true)
+                [ -n "$window" ] && break
+                kill -0 "$started" 2> /dev/null || break
+              done
+              cat "/proc/$started/maps" > "$MAPS" 2> /dev/null || true
+              kill "$started" 2> /dev/null || true
+              wait "$started" 2> /dev/null || true
+              [ -n "$window" ]
+              SH
+              log="$RUNNER_TEMP/app.log"
+              maps="$RUNNER_TEMP/app.maps"
+              : > "$log"
+              : > "$maps"
+              status=0
+              APP="$app" LOG="$log" MAPS="$maps" CLASS="$PIECE" NO_COLOR=1 xvfb-run -a bash "$RUNNER_TEMP/start.sh" || status=$?
+              echo "bin/$PIECE's output:"
+              cat "$log"
+              echo "The packages of the libraries bin/$PIECE loaded:"
+              awk '$6 ~ /\.so/ { print $6 }' "$maps" | sort -u | while IFS= read -r library; do
+                dpkg -S "$library" 2> /dev/null || dpkg -S "${library#/usr}" 2> /dev/null || echo "$library (no package): -"
+              done | awk -F': ' '{ print $1 }' | tr ',' '\n' | awk '{ $1 = $1; print }' | sort -u | paste -s -d ' ' -
+              if [ "$status" -ne 0 ]; then
+                fail "bin/$PIECE showed no window of class $PIECE within 20 s; the class is the name the app gives its window (winit's \`name\`, which must be the piece's name)"
+              fi
+              while IFS= read -r pattern; do
+                if grep -qF -- "$pattern" "$log"; then
+                  fail "bin/$PIECE's output holds \"$pattern\" after it started"
+                fi
+              done < <(jq -r '.[]' <<< "$FAILURES")
+              echo "$PIECE: bin/$PIECE showed its window, class $PIECE"
+        - name: Start the app from its archive on Windows
+          if: inputs.os == 'windows'
+          shell: pwsh
+          env:
+              PIECE: ${{ inputs.piece }}
+              TARGET: ${{ inputs.target }}
+              FAILURES: ${{ inputs.failures }}
+              ASSETS: ${{ runner.temp }}/assets
+          run: |
+              # Unpack `<piece>-<target>.tar.gz` into a fresh folder on this fresh runner
+              # and start `bin\<piece>.exe` from it once.
+              #
+              # Reads PIECE, TARGET, FAILURES (a JSON array of the strings that fail the
+              # start) and ASSETS (the directory holding the archive).
+              $ErrorActionPreference = 'Stop'
+
+              function Fail([string] $message) {
+                [Console]::Error.WriteLine("${env:PIECE}: $message")
+                exit 1
+              }
+
+              $fresh = Join-Path $env:RUNNER_TEMP 'start'
+              New-Item -ItemType Directory -Path $fresh | Out-Null
+              # Windows' own tar (bsdtar) reads the gzip.
+              & "$env:SystemRoot\System32\tar.exe" -xzf (Join-Path $env:ASSETS "$env:PIECE-$env:TARGET.tar.gz") -C $fresh
+              if ($LASTEXITCODE -ne 0) { Fail "tar could not unpack $env:PIECE-$env:TARGET.tar.gz" }
+              $app = Join-Path $fresh "bin\$env:PIECE.exe"
+              if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { Fail "the archive holds no bin\$env:PIECE.exe" }
+
+              $stdout = Join-Path $env:RUNNER_TEMP 'app.stdout'
+              $stderr = Join-Path $env:RUNNER_TEMP 'app.stderr'
+              # The app's environment: Direct3D 12, plain output, and only Windows' own
+              # folders to find DLLs in. Restored once it has started.
+              $path = $env:PATH
+              $env:WGPU_BACKEND = 'dx12'
+              $env:NO_COLOR = '1'
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              $process = Start-Process -FilePath $app -WorkingDirectory $fresh -PassThru `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+              # Kept, so the exit code can be read after the process ends.
+              $null = $process.Handle
+              $env:PATH = $path
+              Start-Sleep -Seconds 20
+              $running = -not $process.HasExited
+              if ($running) {
+                Stop-Process -Id $process.Id -Force
+                $process.WaitForExit()
+              }
+              Write-Output "bin\$env:PIECE.exe's output:"
+              Get-Content -LiteralPath $stdout, $stderr
+              if (-not $running) { Fail "bin\$env:PIECE.exe was not running 20 s after it started (exit code $($process.ExitCode))" }
+              foreach ($pattern in ($env:FAILURES | ConvertFrom-Json)) {
+                if (Select-String -LiteralPath $stdout, $stderr -SimpleMatch -Pattern $pattern -Quiet) {
+                  Fail "bin\$env:PIECE.exe's output holds `"$pattern`" after it started"
+                }
+              }
+              Write-Output "${env:PIECE}: bin\$env:PIECE.exe was running 20 s after it started"

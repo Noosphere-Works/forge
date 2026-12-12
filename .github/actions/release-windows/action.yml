@@ -1,0 +1,114 @@
+# The `windows` job's steps: a desktop app's Windows binary, compiled where Windows builds
+# it, on the caller's `windows_runner`, which has no Nix. rustup installs the release of the
+# flake's toolchain, and the job refuses unless that rustc's commit is the one `plan` read
+# from the flake's (`rustc -vV`), so the `.exe` is built by the dev shell's compiler. The
+# crates come from their registries under `--locked`, so `Cargo.lock`'s checksums hold; a
+# private git dependency is read through `NP_GIT_TOKEN` with cargo's git CLI. The `binary`
+# job places the `.exe` in the target's prefix, inspects and packs it. The job has checked
+# out the project at the commit to release.
+name: Release Windows compile
+description: Compile a desktop app's Windows binary with rustup at the flake's rustc
+
+inputs:
+    piece:
+        description: The piece's name, its crate's package
+        required: true
+    tag:
+        description: The release tag
+        required: true
+    target:
+        description: The release target (`windows-x86_64`)
+        required: true
+    triple:
+        description: The target triple
+        required: true
+    rustflags:
+        description: The target's RUSTFLAGS
+        required: true
+    cargo_args:
+        description: "cargo's arguments after `--package <piece>`, as a JSON array"
+        required: true
+    profile:
+        description: The folder under `target/<triple>/` holding the binary
+        required: true
+    release:
+        description: The rustc release (X.Y.Z) of the flake's toolchain
+        required: true
+    commit:
+        description: The commit hash that rustc reports
+        required: true
+    git_token:
+        description: The secret NP_GIT_TOKEN (`release.yml`), or empty
+        required: false
+        default: ''
+
+runs:
+    using: composite
+    steps:
+        - name: Compile the binary
+          shell: bash
+          env:
+              PIECE: ${{ inputs.piece }}
+              TARGET: ${{ inputs.target }}
+              TRIPLE: ${{ inputs.triple }}
+              TARGET_RUSTFLAGS: ${{ inputs.rustflags }}
+              CARGO_ARGS: ${{ inputs.cargo_args }}
+              PROFILE: ${{ inputs.profile }}
+              RELEASE: ${{ inputs.release }}
+              COMMIT: ${{ inputs.commit }}
+              NP_GIT_TOKEN: ${{ inputs.git_token }}
+          run: |
+              # Compile `bin/<piece>.exe` for TARGET with rustup's RELEASE, checked against
+              # COMMIT, and leave it in $RUNNER_TEMP/compiled for upload.
+              #
+              # Reads PIECE, TARGET, TRIPLE, TARGET_RUSTFLAGS, CARGO_ARGS (a JSON array of
+              # cargo's arguments after `--package <piece>`), PROFILE (the folder under
+              # `target/<triple>/` holding the binary), RELEASE, COMMIT and NP_GIT_TOKEN.
+              set -euo pipefail
+
+              fail() {
+                echo "$PIECE: $*" >&2
+                exit 1
+              }
+
+              [[ "$RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "\"$RELEASE\" is not a rustc release X.Y.Z"
+              [[ "$PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || fail "\"$PROFILE\" is not a cargo profile name"
+              rustup toolchain install "$RELEASE" --profile minimal --target "$TRIPLE" --no-self-update
+              about=$(rustc "+$RELEASE" -vV)
+              echo "$about"
+              commit=$(awk '$1 == "commit-hash:" { print $2 }' <<< "$about")
+              if [ "$commit" != "$COMMIT" ]; then
+                fail "this runner's rustc $RELEASE is commit ${commit:-unknown}, not the dev shell's $COMMIT"
+              fi
+
+              # NP_GIT_TOKEN, when set, reads the private github.com repositories the
+              # project's crates come from, for this step only: git's url rewrite carries
+              # it, and cargo fetches with git's CLI, which reads the rewrite. Unset, git
+              # and cargo run as configured.
+              if [ -n "${NP_GIT_TOKEN:-}" ]; then
+                export GIT_CONFIG_COUNT=1
+                export GIT_CONFIG_KEY_0="url.https://x-access-token:$NP_GIT_TOKEN@github.com/.insteadOf"
+                export GIT_CONFIG_VALUE_0=https://github.com/
+                export CARGO_NET_GIT_FETCH_WITH_CLI=true
+              fi
+              unset NP_GIT_TOKEN
+
+              # jq on Windows ends its lines with CR LF.
+              arguments=()
+              while IFS= read -r argument; do
+                arguments+=("$argument")
+              done < <(jq -r '.[]' <<< "$CARGO_ARGS" | tr -d '\r')
+              RUSTFLAGS="$TARGET_RUSTFLAGS" cargo "+$RELEASE" build --locked --target "$TRIPLE" \
+                --package "$PIECE" ${arguments[@]+"${arguments[@]}"} \
+                || fail "$PIECE did not build for $TARGET"
+
+              compiled=$(cygpath -u "$RUNNER_TEMP")/compiled
+              mkdir -p "$compiled"
+              cp "target/$TRIPLE/$PROFILE/$PIECE.exe" "$compiled/$PIECE.exe"
+              ls -l "$compiled"
+        # Named apart from the archives, which `publish` collects by the tag.
+        - uses: actions/upload-artifact@v4
+          with:
+              name: compiled-${{ inputs.tag }}-${{ inputs.target }}
+              path: ${{ runner.temp }}/compiled/
+              if-no-files-found: error

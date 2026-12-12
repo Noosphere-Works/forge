@@ -1,0 +1,71 @@
+# The `build` job's steps: build the piece's package, the release's build gate. The job
+# has checked out the project at the commit to release.
+name: Release build
+description: Build a piece's flake package
+
+inputs:
+    package:
+        description: The piece's flake package (`packages.<system>.<package>`)
+        required: true
+    git_token:
+        description: The secret NP_GIT_TOKEN (`release.yml`), or empty
+        required: false
+        default: ''
+    free_runner_disk:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache_public_key:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache_access_key_id:
+        description: The secret NP_NIX_CACHE_ACCESS_KEY_ID
+        required: false
+        default: ''
+    nix_cache_secret_access_key:
+        description: The secret NP_NIX_CACHE_SECRET_ACCESS_KEY
+        required: false
+        default: ''
+    nix_cache_signing_key:
+        description: The secret NP_NIX_CACHE_SIGNING_KEY
+        required: false
+        default: ''
+
+runs:
+    using: composite
+    steps:
+        - uses: ./.forge-release/.github/actions/release-nix
+          with:
+              free_runner_disk: ${{ inputs.free_runner_disk }}
+              nix_cache: ${{ inputs.nix_cache }}
+              nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
+              access_key_id: ${{ inputs.nix_cache_access_key_id }}
+              secret_access_key: ${{ inputs.nix_cache_secret_access_key }}
+              signing_key: ${{ inputs.nix_cache_signing_key }}
+        - name: Build the package
+          shell: bash
+          env:
+              PACKAGE: ${{ inputs.package }}
+              NP_GIT_TOKEN: ${{ inputs.git_token }}
+          run: |
+              set -euo pipefail
+
+              # NP_GIT_TOKEN, when set, reads the private github.com repositories the
+              # flake fetches, for this step only: git's url rewrite carries it to git
+              # fetches (crane's `builtins.fetchGit` of a cargo git dependency,
+              # `git+https` inputs), Nix's `access-tokens` to `github:` inputs. Unset,
+              # Nix and git run as configured.
+              if [ -n "${NP_GIT_TOKEN:-}" ]; then
+                export NIX_CONFIG="access-tokens = github.com=$NP_GIT_TOKEN"
+                export GIT_CONFIG_COUNT=1
+                export GIT_CONFIG_KEY_0="url.https://x-access-token:$NP_GIT_TOKEN@github.com/.insteadOf"
+                export GIT_CONFIG_VALUE_0=https://github.com/
+              fi
+              unset NP_GIT_TOKEN
+
+              nix build ".#$PACKAGE" --print-build-logs

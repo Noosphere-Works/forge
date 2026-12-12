@@ -1,0 +1,357 @@
+# The `binary` job's steps, for one release target `plan` found in the flake's
+# `legacyPackages.<system>.npRelease.<piece>.targets`: build the target's install prefix,
+# inspect every file in it with the `lib.release.inspect` of the forge the project's flake
+# locks, and pack it. A desktop app's `darwin-aarch64` target is its `<Title>.app` bundle,
+# which the job seals ad hoc before inspecting it, and starts from the packed archive. Its
+# `linux-x86_64` target is an install prefix whose binary the job builds outside Nix, on the
+# caller's `linux_desktop_runner`, whose glibc must be the target's floor. Its
+# `windows-x86_64` target (a Bevy app's) is an install prefix whose `.exe` the `windows` job
+# compiled and this job places. Its `web` target (a Bevy app's) is its site. The job has
+# checked out the project at the commit to release.
+name: Release binary
+description: Build, inspect and pack one release target
+
+inputs:
+    piece:
+        description: The piece's name
+        required: true
+    kind:
+        description: cli, desktop, backend, web, library, flake or unknown
+        required: true
+    tag:
+        description: The release tag
+        required: true
+    target:
+        description: The release target
+        required: true
+    system:
+        description: The Nix system this runner builds
+        required: true
+    target_sha:
+        description: The commit to release
+        required: true
+    git_token:
+        description: The secret NP_GIT_TOKEN (`release.yml`), or empty
+        required: false
+        default: ''
+    free_runner_disk:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache_public_key:
+        description: As in `release.yml`
+        required: false
+        default: ''
+    nix_cache_access_key_id:
+        description: The secret NP_NIX_CACHE_ACCESS_KEY_ID
+        required: false
+        default: ''
+    nix_cache_secret_access_key:
+        description: The secret NP_NIX_CACHE_SECRET_ACCESS_KEY
+        required: false
+        default: ''
+    nix_cache_signing_key:
+        description: The secret NP_NIX_CACHE_SIGNING_KEY
+        required: false
+        default: ''
+
+runs:
+    using: composite
+    steps:
+        - uses: ./.forge-release/.github/actions/release-nix
+          with:
+              free_runner_disk: ${{ inputs.free_runner_disk }}
+              nix_cache: ${{ inputs.nix_cache }}
+              nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
+              access_key_id: ${{ inputs.nix_cache_access_key_id }}
+              secret_access_key: ${{ inputs.nix_cache_secret_access_key }}
+              signing_key: ${{ inputs.nix_cache_signing_key }}
+        - uses: actions/download-artifact@v4
+          if: inputs.kind == 'desktop' && inputs.target == 'windows-x86_64'
+          with:
+              name: compiled-${{ inputs.tag }}-${{ inputs.target }}
+              path: ${{ runner.temp }}/compiled
+        # The inspector is the one in the forge the project's flake locks, so the rules
+        # move with that input; a lock from before forge had one fails here.
+        - name: Write the inspector recipe
+          shell: bash
+          run: |
+              set -euo pipefail
+              cat > "$RUNNER_TEMP/inspect.nix" <<'NIX'
+              # forge's release inspector, from the forge the flake at FLAKE locks, built
+              # with the flake's nixpkgs for SYSTEM.
+              let
+                env =
+                  name:
+                  let
+                    value = builtins.getEnv name;
+                  in
+                  if value == "" then throw "${name} is not set" else value;
+                flake = builtins.getFlake (env "FLAKE");
+                forge = flake.inputs.forge or (throw "the flake has no forge input");
+                nixpkgs = flake.inputs.nixpkgs or (throw "the flake has no nixpkgs input");
+              in
+              if forge ? lib.release.inspect then
+                forge.lib.release.inspect { pkgs = nixpkgs.legacyPackages.${env "SYSTEM"}; }
+              else
+                throw "the flake's forge has no `lib.release.inspect`: update the forge input"
+              NIX
+        - name: Build, inspect and pack the target
+          shell: bash
+          env:
+              PIECE: ${{ inputs.piece }}
+              KIND: ${{ inputs.kind }}
+              TARGET: ${{ inputs.target }}
+              SYSTEM: ${{ inputs.system }}
+              TARGET_SHA: ${{ inputs.target_sha }}
+              ASSETS: ${{ runner.temp }}/assets
+              COMPILED: ${{ runner.temp }}/compiled
+              NP_GIT_TOKEN: ${{ inputs.git_token }}
+          run: |
+              # Build, inspect and pack one of a piece's release targets, a CLI's, a desktop
+              # app's or a flake piece's alike: the one the flake lists as
+              # `legacyPackages.<system>.npRelease.<piece>.targets.<target>`, an install
+              # prefix packed whole as `<piece>-<target>.tar.gz` (`./bin/<piece>`, …; a
+              # desktop app's `./<Title>.app`).
+              #
+              # Reads PIECE, KIND, TARGET, SYSTEM (the system this runner builds),
+              # TARGET_SHA, ASSETS (the directory the archive lands in), COMPILED (where a
+              # desktop app's Windows `.exe` was downloaded), NP_GIT_TOKEN and the
+              # inspector recipe at $RUNNER_TEMP/inspect.nix. Whatever builds it, every
+              # file in the prefix must pass the inspector: a Linux executable static
+              # (musl), a Windows one free of unshipped mingw runtime DLLs, a macOS one
+              # signed, none linking /nix/store; a desktop app's bundle sealed, its code in
+              # Apple's places and linking only macOS's libraries; a desktop app's Linux
+              # binary dynamic, loading only the system's libraries and no glibc newer than
+              # the floor; its Windows `.exe` a GUI program importing only the DLLs its
+              # target allows; its site a page, glue and wasm naming no store path. The job
+              # runs no CLI; a desktop app's bundle is started once from the packed
+              # archive, and its Linux and Windows archives by `start`.
+              # macOS ships bash 3.2: no mapfile or associative arrays here.
+              set -euo pipefail
+
+              # NP_GIT_TOKEN, when set, reads the private github.com repositories the
+              # flake fetches, for this step only: git's url rewrite carries it to git
+              # fetches (crane's `builtins.fetchGit` of a cargo git dependency,
+              # `git+https` inputs), Nix's `access-tokens` to `github:` inputs. Unset,
+              # Nix and git run as configured.
+              if [ -n "${NP_GIT_TOKEN:-}" ]; then
+                export NIX_CONFIG="access-tokens = github.com=$NP_GIT_TOKEN"
+                export GIT_CONFIG_COUNT=1
+                export GIT_CONFIG_KEY_0="url.https://x-access-token:$NP_GIT_TOKEN@github.com/.insteadOf"
+                export GIT_CONFIG_VALUE_0=https://github.com/
+              fi
+              unset NP_GIT_TOKEN
+
+              fail() {
+                echo "$PIECE: $*" >&2
+                exit 1
+              }
+
+              # Checked before the build, so an unknown target costs no build.
+              case "$TARGET" in
+                linux-x86_64 | windows-x86_64 | darwin-aarch64 | darwin-x86_64 | web) ;;
+                *) fail "$TARGET is not a target this workflow builds" ;;
+              esac
+              if [ "$KIND" = desktop ]; then
+                case "$TARGET" in
+                  darwin-aarch64 | linux-x86_64 | windows-x86_64 | web) ;;
+                  *) fail "forge releases a desktop app for darwin-aarch64, linux-x86_64, windows-x86_64 and web only, not $TARGET" ;;
+                esac
+              elif [ "$TARGET" = web ]; then
+                fail "web is a desktop app's target (a Bevy app's site), not a $KIND's"
+              fi
+
+              build=$(mktemp -d)
+              out="$build/$TARGET"
+              nix build ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET" \
+                --print-build-logs --out-link "$out"
+
+              # A writable copy of the prefix: the store's read-only modes would make the
+              # directories an extraction creates, or merges into, read-only. Copying keeps
+              # links as links, which the inspector refuses.
+              prefix="$build/prefix"
+              mkdir "$prefix"
+              cp -R "$out/." "$prefix/"
+              chmod -R u+w "$prefix"
+
+              # A desktop app's target is its bundle, `<Title>.app`, named by the target's
+              # `passthru.bundle`. The runner's codesign seals it ad hoc, so the signing
+              # identity lives in this one place; the seal records each helper in
+              # `Contents/Helpers/` and each framework as nested code, keeping their own ad
+              # hoc signatures, which forge's build gave them.
+              # A bundle's start fails on a line of its output holding one of the target's
+              # `passthru.failures` (a panic, and for a Bevy app a line at its ERROR level),
+              # or `panicked at` when it names none.
+              bundle=""
+              failures='["panicked at"]'
+              if [ "$KIND" = desktop ] && [ "$TARGET" = darwin-aarch64 ]; then
+                bundle=$(nix eval --raw ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.bundle") \
+                  || fail "$TARGET has no passthru.bundle naming its <Title>.app"
+                failures=$(nix eval --json ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET" \
+                  --apply 'target: target.failures or [ "panicked at" ]') \
+                  || fail "$TARGET's passthru.failures does not evaluate"
+                jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' <<< "$failures" > /dev/null \
+                  || fail "$TARGET's passthru.failures is not a list of strings: $failures"
+                case "$bundle" in
+                  */* | .app | ..app) fail "$TARGET's passthru.bundle is \"$bundle\", not a <Title>.app name" ;;
+                  ?*.app) ;;
+                  *) fail "$TARGET's passthru.bundle is \"$bundle\", not a <Title>.app name" ;;
+                esac
+                [ -d "$prefix/$bundle" ] || fail "$TARGET holds no $bundle"
+                codesign --force --sign - --timestamp=none "$prefix/$bundle" \
+                  || fail "codesign could not seal $bundle"
+              fi
+
+              # A desktop app's Linux target is the install prefix around its binary, which
+              # is built here, outside Nix, and placed at `bin/<piece>`. The target's
+              # `passthru.native` gives what the build needs: the flake's own toolchain, the
+              # crates the Nix build vendored and the flags that keep the store out of the
+              # binary (`--remap-path-prefix` of the vendored crates, and the runner's `cc`
+              # as the linker); the apt packages holding the window libraries it links; the
+              # glibc floor, which must be this runner's own glibc (`plan` put the target on
+              # the caller's `linux_desktop_runner`; a runner with another glibc fails here,
+              # before the build); and the libraries the binary may need. So the binary is
+              # linked against this runner's libraries, as a native build: nothing is
+              # emulated or cross-compiled.
+              inspection=()
+              if [ "$KIND" = desktop ] && [ "$TARGET" = linux-x86_64 ]; then
+                [ "$(uname -m)" = x86_64 ] || fail "$TARGET builds natively on an x86_64 runner, not $(uname -m)"
+                attribute=".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.native"
+                native=$(nix eval --json "$attribute") || fail "$TARGET has no passthru.native for its build"
+                crate=$(jq -r '.crate' <<< "$native")
+                [ "$crate" = "$PIECE" ] || fail "$TARGET's passthru.native builds $crate, not $PIECE"
+                triple=$(jq -r '.triple' <<< "$native")
+                rustflags=$(jq -r '.rustflags' <<< "$native")
+                glibc=$(jq -r '.glibc' <<< "$native")
+                [[ "$glibc" =~ ^[0-9]+\.[0-9]+$ ]] || fail "$TARGET's passthru.native.glibc is \"$glibc\", not a glibc version such as 2.35"
+                host=$(getconf GNU_LIBC_VERSION) || fail "this runner reports no glibc version (getconf GNU_LIBC_VERSION)"
+                host=${host#glibc }
+                echo "$TARGET: this runner's glibc is $host, the target's floor $glibc"
+                if [ "$host" != "$glibc" ]; then
+                  fail "this runner's glibc is $host, not $TARGET's floor $glibc: linux_desktop_runner (or NP_LINUX_DESKTOP_RUNNER) must name an x86_64 runner whose glibc is $glibc, such as an Ubuntu 22.04 one for 2.35"
+                fi
+                needed=$(jq -r '.needed | join(" ")' <<< "$native")
+                packages=$(jq -r '.packages | join(" ")' <<< "$native")
+                for package in $packages; do
+                  [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || fail "$TARGET's passthru.native.packages holds \"$package\", not an apt package name"
+                done
+                profile=$(jq -r '.profile' <<< "$native")
+                [[ "$profile" =~ ^[A-Za-z0-9_-]+$ ]] || fail "$TARGET's passthru.native.profile is \"$profile\", not a cargo profile name"
+                jq -e '.cargoArgs | type == "array" and all(.[]; type == "string")' <<< "$native" > /dev/null \
+                  || fail "$TARGET's passthru.native.cargoArgs is not a list of strings"
+                arguments=()
+                while IFS= read -r argument; do
+                  arguments+=("$argument")
+                done < <(jq -r '.cargoArgs[]' <<< "$native")
+                toolchain=$(nix build "$attribute.toolchain" --no-link --print-out-paths --print-build-logs) \
+                  || fail "$TARGET's toolchain did not build"
+                vendor=$(nix build "$attribute.vendor" --no-link --print-out-paths --print-build-logs) \
+                  || fail "$TARGET's vendored crates did not build"
+
+                sudo apt-get update -q
+                # One word per package, checked above.
+                # shellcheck disable=SC2086
+                sudo apt-get install -y -q --no-install-recommends $packages
+
+                [ ! -e "$prefix/bin/$PIECE" ] || fail "$TARGET's prefix already holds bin/$PIECE"
+                # Outside the dev shell: the runner's `cc`, linker and libraries come first
+                # on PATH, and the toolchain's `rustc` and `cargo` are named. Only what the
+                # build needs is passed, with a cargo home of its own.
+                env -i HOME="$HOME" PATH="/usr/bin:/bin:$toolchain/bin" RUSTC="$toolchain/bin/rustc" \
+                  CARGO_HOME="$build/cargo" RUSTFLAGS="$rustflags" \
+                  "$toolchain/bin/cargo" build --locked --offline \
+                  --config "$vendor/config.toml" --target "$triple" --target-dir "$build/target" \
+                  --package "$PIECE" ${arguments[@]+"${arguments[@]}"} \
+                  || fail "$PIECE did not build for $TARGET"
+                mkdir -p "$prefix/bin"
+                cp "$build/target/$triple/$profile/$PIECE" "$prefix/bin/$PIECE"
+                inspection=("$glibc" "$needed")
+              fi
+
+              # A desktop app's Windows target is the install prefix around its `.exe`,
+              # which the `windows` job compiled and this job downloaded; it is placed at
+              # `bin/<piece>.exe` and inspected against the DLLs the target allows
+              # (`passthru.native.needed`).
+              if [ "$KIND" = desktop ] && [ "$TARGET" = windows-x86_64 ]; then
+                native=$(nix eval --json ".#legacyPackages.$SYSTEM.npRelease.$PIECE.targets.$TARGET.native" \
+                  --apply 'native: { inherit (native) crate needed; os = native.os or "linux"; }') \
+                  || fail "$TARGET has no passthru.native for its build"
+                crate=$(jq -r '.crate' <<< "$native")
+                [ "$crate" = "$PIECE" ] || fail "$TARGET's passthru.native builds $crate, not $PIECE"
+                [ "$(jq -r '.os' <<< "$native")" = windows ] || fail "$TARGET's passthru.native.os is not windows"
+                needed=$(jq -r '.needed | join(" ")' <<< "$native")
+                [ -f "$COMPILED/$PIECE.exe" ] || fail "the windows job left no $PIECE.exe"
+                [ ! -e "$prefix/bin/$PIECE.exe" ] || fail "$TARGET's prefix already holds bin/$PIECE.exe"
+                mkdir -p "$prefix/bin"
+                cp "$COMPILED/$PIECE.exe" "$prefix/bin/$PIECE.exe"
+                inspection=("$needed")
+              fi
+
+              # FLAKE pins the checkout at TARGET_SHA (shallow: actions/checkout fetches
+              # one commit).
+              FLAKE="git+file://$PWD?rev=$TARGET_SHA&shallow=1"
+              export FLAKE SYSTEM
+              inspector=$(nix build --impure --expr "import \"$RUNNER_TEMP/inspect.nix\"" \
+                --no-link --print-out-paths --print-build-logs) \
+                || fail "the inspector from the flake's forge did not build"
+              # bash 3.2 (macOS) treats an empty "${inspection[@]}" as unset.
+              if ! "$inspector/bin/forge-release-inspect" "$TARGET" "$prefix" "$PIECE" "$KIND" ${inspection[@]+"${inspection[@]}"}; then
+                fail "$TARGET did not pass inspection"
+              fi
+
+              mkdir -p "$ASSETS"
+              # No AppleDouble `._` files or extended attributes in the archive.
+              export COPYFILE_DISABLE=1
+              # The archive is the whole prefix.
+              tar czf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$prefix" .
+              ls -l "$ASSETS"
+
+              # A desktop app's bundle starts from its archive, unpacked to a fresh folder,
+              # with colour off (NO_COLOR), so its output is plain text: 20 s after `open`
+              # the process running the bundle's executable is alive, and its output holds
+              # none of `failures`. Then it is stopped.
+              if [ -n "$bundle" ]; then
+                # The real path: `ps` shows the one the executable runs from.
+                fresh=$(cd "$(mktemp -d "$RUNNER_TEMP/start.XXXXXX")" && pwd -P)
+                tar xzf "$ASSETS/$PIECE-$TARGET.tar.gz" -C "$fresh"
+                logs=$(mktemp -d "$RUNNER_TEMP/logs.XXXXXX")
+                : > "$logs/stdout"
+                : > "$logs/stderr"
+                open -n -W --env NO_COLOR=1 --stdout "$logs/stdout" --stderr "$logs/stderr" "$fresh/$bundle" &
+                opened=$!
+                sleep 20
+                # The process whose command runs `Contents/MacOS/<piece>` from the fresh
+                # folder, which holds the bundle alone. Both are matched as plain text,
+                # without the title between them: `ps` escapes a title's non-ASCII
+                # characters, and macOS hands the path over decomposed.
+                running=$(ps -axww -o pid=,command= \
+                  | FRESH="$fresh/" EXECUTABLE="/Contents/MacOS/$PIECE" \
+                    awk 'index($0, ENVIRON["FRESH"]) && index($0, ENVIRON["EXECUTABLE"]) { print $1 }')
+                while read -r pid; do
+                  if [ -n "$pid" ]; then
+                    kill "$pid" || true
+                  fi
+                done <<< "$running"
+                wait "$opened" || true
+                echo "$bundle's output:"
+                cat "$logs/stdout" "$logs/stderr"
+                if [ -z "$running" ]; then
+                  fail "$bundle was not running 20 s after it was opened"
+                fi
+                while IFS= read -r pattern; do
+                  if grep -qF -- "$pattern" "$logs/stdout" "$logs/stderr"; then
+                    fail "$bundle's output holds \"$pattern\" after it was opened"
+                  fi
+                done < <(jq -r '.[]' <<< "$failures")
+                echo "$PIECE: $bundle was running 20 s after it was opened"
+              fi
+        - uses: actions/upload-artifact@v4
+          with:
+              name: ${{ inputs.tag }}-${{ inputs.target }}
+              path: ${{ runner.temp }}/assets/
+              if-no-files-found: error

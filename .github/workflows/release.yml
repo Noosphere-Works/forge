@@ -5,14 +5,25 @@
 # This repository dispatches the same file locally.
 #
 # `np release <change-id>` supplies the commit and every pending release at
-# it. `plan` checks that list against the commit and finds each piece's
-# release targets; then each piece runs `release-piece.yml` in this
-# repository at this ref. A piece with no targets publishes its note alone.
+# it. `plan` checks that list against the commit, finds each piece's release
+# targets, and routes the piece to the one per-piece workflow in this repository,
+# at this ref, that holds exactly the jobs the piece runs, so no job inside a piece
+# is ever skipped:
+# - `release-piece-note.yml`: `build` and `publish`, for a piece with no targets,
+#   which publishes its note alone;
+# - `release-piece-targets.yml`: `build`, `binary` per target, `publish`;
+# - `release-piece-started.yml`: those and `start` per started archive;
+# - `release-piece-windows.yml`: those and `windows` per Windows compile.
+# Each workflow has one caller job here, a matrix over the pieces routed to it; a
+# workflow no piece is routed to shows one skipped row, its caller's literal name.
+# The jobs' steps live once, in the composite actions under `.github/actions/`,
+# which each job checks out from this repository at its own workflow's commit.
 # One secret is passed on, and only to the jobs that run Nix on the project:
 # `NP_GIT_TOKEN`, optional, a fine-grained read-only GitHub token. `plan` (whose
-# `nix eval` can fetch a cargo git dependency through crane) and the piece's `build`
-# and `binary` jobs use it to read private github.com repositories; `publish` never
-# receives it and publishes with the run's own token. Without it, nothing changes.
+# `nix eval` can fetch a cargo git dependency through crane) and the piece's `build`,
+# `windows` and `binary` jobs use it to read private github.com repositories;
+# `publish` never receives it and publishes with the run's own token. Without it,
+# nothing changes.
 #
 # Every job runs on a runner the project names; forge names none. Each runner is its
 # input (`linux_runner`, `macos_runner`, `windows_runner`, `linux_desktop_runner`) or,
@@ -107,8 +118,14 @@ concurrency:
 jobs:
     plan:
         runs-on: ${{ inputs.linux_runner || vars.NP_LINUX_RUNNER }}
+        # `releases`: each checked release by its tag; the others: the tags of the pieces
+        # routed to each per-piece workflow, `[]` for none.
         outputs:
             releases: ${{ steps.plan.outputs.releases }}
+            note: ${{ steps.plan.outputs.note }}
+            targets: ${{ steps.plan.outputs.targets }}
+            started: ${{ steps.plan.outputs.started }}
+            windows: ${{ steps.plan.outputs.windows }}
         steps:
             - uses: actions/checkout@v4
               with:
@@ -134,11 +151,13 @@ jobs:
                   LINUX_DESKTOP_RUNNER: ${{ inputs.linux_desktop_runner || vars.NP_LINUX_DESKTOP_RUNNER }}
               run: |
                   # Check every release `np release` dispatched against the commit it pinned, find
-                  # each piece's release targets, and hand the checked list to the piece jobs.
+                  # each piece's release targets, and route each piece to its per-piece workflow.
                   #
                   # Reads TARGET_SHA (the commit to release), RELEASES (a JSON array of
-                  # {piece, tag, note, kind, package, version}) and NP_GIT_TOKEN; writes
-                  # `releases=<json>` to GITHUB_OUTPUT, each release with `targets` added: a
+                  # {piece, tag, note, kind, package, version}) and NP_GIT_TOKEN; writes to
+                  # GITHUB_OUTPUT `releases=<json>`, an object holding each release by its tag,
+                  # and, for each route (`note`, `targets`, `started`, `windows`), `<route>=<json>`,
+                  # the tags of the pieces routed to it. Each release has `targets` added: a
                   # JSON array of {target, system, runner, label}, empty for a piece whose flake
                   # lists none, `label` naming the steps its `binary` job takes; `windows`: a
                   # JSON array of {target, runner, triple, rustflags, cargoArgs, profile, release,
@@ -634,35 +653,141 @@ jobs:
                     exit 1
                   fi
 
-                  jq -r '.[] | "\(.tag) (\(.kind), .#\(.package)): \(.note)"' <<< "$planned"
-                  echo "releases=$planned" >> "$GITHUB_OUTPUT"
+                  # Each per-piece workflow and the jobs it holds beside `build` and `publish`,
+                  # which every piece runs. This table and the workflows must agree: each
+                  # route is `release-piece-<route>.yml`, called by `release.yml`'s `<route>`
+                  # job, and `plan`'s output `<route>`.
+                  routes='{"note": [], "targets": ["binary"], "started": ["binary", "start"], "windows": ["windows", "binary", "start"]}'
 
-    piece:
-        name: ${{ matrix.tag }}
+                  # A piece's own jobs beside `build` and `publish`: `windows` for each
+                  # Windows compile, `binary` for each target, `start` for each started archive.
+                  jobs_of() {
+                    jq -c '[(if .windows != [] then "windows" else empty end),
+                      (if .targets != [] then "binary" else empty end),
+                      (if .starts != [] then "start" else empty end)]' <<< "$1"
+                  }
+
+                  # The route `plan` gives a piece, by its Windows compiles, starts and
+                  # targets. A piece is refused unless that workflow holds exactly its jobs: a
+                  # missing job would never run, an extra one would be skipped inside it.
+                  route_of() {
+                    jq -r 'if .windows != [] then "windows"
+                      elif .starts != [] then "started"
+                      elif .targets != [] then "targets"
+                      else "note"
+                      end' <<< "$1"
+                  }
+
+                  # The jobs as a sentence: `build, binary, start and publish`.
+                  sentence() {
+                    jq -r '(["build"] + .) | join(", ") + " and publish"' <<< "$1"
+                  }
+
+                  routed=$(jq -nc --argjson routes "$routes" '$routes | map_values([])')
+                  for ((index = 0; index < count; index++)); do
+                    release=$(jq -c --argjson i "$index" '.[$i]' <<< "$planned")
+                    piece=$(jq -r '.piece' <<< "$release")
+                    tag=$(jq -r '.tag' <<< "$release")
+                    jobs=$(jobs_of "$release")
+                    route=$(route_of "$release")
+                    holds=$(jq -c --arg route "$route" '.[$route]' <<< "$routes")
+                    if [ "$holds" = null ]; then
+                      problem "$piece: routed to release-piece-$route.yml, which does not exist"
+                    elif [ "$holds" != "$jobs" ]; then
+                      fits=$(jq -r --argjson jobs "$jobs" 'to_entries | map(select(.value == $jobs) | "release-piece-\(.key).yml") | first // "no release workflow"' <<< "$routes")
+                      problem "$piece: runs $(sentence "$jobs"), but is routed to release-piece-$route.yml, which runs $(sentence "$holds"); $fits holds exactly its jobs"
+                    else
+                      routed=$(jq -c --arg route "$route" --arg tag "$tag" '.[$route] += [$tag]' <<< "$routed")
+                      echo "$tag (release-piece-$route.yml): $(sentence "$jobs")"
+                    fi
+                  done
+                  if [ -n "$problems" ]; then
+                    echo "the releases cannot be routed:" >&2
+                    printf '%s' "$problems" >&2
+                    exit 1
+                  fi
+
+                  jq -r '.[] | "\(.tag) (\(.kind), .#\(.package)): \(.note)"' <<< "$planned"
+                  {
+                    echo "releases=$(jq -c 'map({key: .tag, value: .}) | from_entries' <<< "$planned")"
+                    jq -r 'to_entries[] | "\(.key)=\(.value | tojson)"' <<< "$routed"
+                  } >> "$GITHUB_OUTPUT"
+
+
+    # One caller per per-piece workflow, each a matrix over the tags of the pieces `plan`
+    # routed to it, so each piece runs as its own workflow and one piece's failure stops
+    # no other's publish. A caller with no piece is skipped; GitHub does not evaluate a
+    # skipped job's name, so each name is literal, and GitHub adds the tag of each
+    # running piece to it. Every caller passes the same release, read by its tag.
+    note:
+        name: pieces with no targets
         needs: plan
+        if: needs.plan.outputs.note != '[]'
         strategy:
             fail-fast: false
             matrix:
-                include: ${{ fromJSON(needs.plan.outputs.releases) }}
+                tag: ${{ fromJSON(needs.plan.outputs.note) }}
         permissions:
             contents: write
-        uses: ./.github/workflows/release-piece.yml
-        with:
-            piece: ${{ matrix.piece }}
+        uses: ./.github/workflows/release-piece-note.yml
+        with: &piece
+            piece: ${{ fromJSON(needs.plan.outputs.releases)[matrix.tag].piece }}
             tag: ${{ matrix.tag }}
-            note: ${{ matrix.note }}
-            kind: ${{ matrix.kind }}
-            package: ${{ matrix.package }}
-            targets: ${{ toJSON(matrix.targets) }}
-            windows: ${{ toJSON(matrix.windows) }}
-            starts: ${{ toJSON(matrix.starts) }}
+            note: ${{ fromJSON(needs.plan.outputs.releases)[matrix.tag].note }}
+            kind: ${{ fromJSON(needs.plan.outputs.releases)[matrix.tag].kind }}
+            package: ${{ fromJSON(needs.plan.outputs.releases)[matrix.tag].package }}
+            targets: ${{ toJSON(fromJSON(needs.plan.outputs.releases)[matrix.tag].targets) }}
+            windows: ${{ toJSON(fromJSON(needs.plan.outputs.releases)[matrix.tag].windows) }}
+            starts: ${{ toJSON(fromJSON(needs.plan.outputs.releases)[matrix.tag].starts) }}
             target_sha: ${{ inputs.target_sha }}
             nix_cache: ${{ inputs.nix_cache }}
             nix_cache_public_key: ${{ inputs.nix_cache_public_key }}
             linux_runner: ${{ inputs.linux_runner || vars.NP_LINUX_RUNNER }}
             free_runner_disk: ${{ inputs.free_runner_disk }}
-        secrets:
+        secrets: &secrets
             NP_GIT_TOKEN: ${{ secrets.NP_GIT_TOKEN }}
             NP_NIX_CACHE_ACCESS_KEY_ID: ${{ secrets.NP_NIX_CACHE_ACCESS_KEY_ID }}
             NP_NIX_CACHE_SECRET_ACCESS_KEY: ${{ secrets.NP_NIX_CACHE_SECRET_ACCESS_KEY }}
             NP_NIX_CACHE_SIGNING_KEY: ${{ secrets.NP_NIX_CACHE_SIGNING_KEY }}
+
+    targets:
+        name: pieces with targets
+        needs: plan
+        if: needs.plan.outputs.targets != '[]'
+        strategy:
+            fail-fast: false
+            matrix:
+                tag: ${{ fromJSON(needs.plan.outputs.targets) }}
+        permissions:
+            contents: write
+        uses: ./.github/workflows/release-piece-targets.yml
+        with: *piece
+        secrets: *secrets
+
+    started:
+        name: pieces with targets to start
+        needs: plan
+        if: needs.plan.outputs.started != '[]'
+        strategy:
+            fail-fast: false
+            matrix:
+                tag: ${{ fromJSON(needs.plan.outputs.started) }}
+        permissions:
+            contents: write
+        uses: ./.github/workflows/release-piece-started.yml
+        with: *piece
+        secrets: *secrets
+
+    windows:
+        name: pieces with a Windows compile
+        needs: plan
+        if: needs.plan.outputs.windows != '[]'
+        strategy:
+            fail-fast: false
+            matrix:
+                tag: ${{ fromJSON(needs.plan.outputs.windows) }}
+        permissions:
+            contents: write
+        uses: ./.github/workflows/release-piece-windows.yml
+        with: *piece
+        secrets: *secrets

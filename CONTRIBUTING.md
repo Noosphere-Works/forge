@@ -7,7 +7,8 @@ forge's product is `flake.lib` (`lib/`). The root `flake.nix` exposes it, the re
 - `lib/` — the recipes a project calls as `forge.lib`.
 - `piece/forge/` — the releasable piece: `piece.toml`, and notes under `release/`.
 - `flake.nix` — `checks` on `x86_64-linux` and `aarch64-darwin`, plus `packages.forge` and empty `legacyPackages.npRelease.forge.targets` so `np release` can publish the note. `nixpkgs` here serves the checks, the formatter and fenix; a project passes its own `pkgs`.
-- `.github/workflows/` — `check.yml` runs the checks; `release.yml` and `release-piece.yml` are the reusable release workflows a project calls at the forge tag it pins. This repository dispatches `release.yml` locally.
+- `.github/workflows/` — `check.yml` runs the checks; `release.yml` and the per-piece `release-piece-<route>.yml` are the reusable release workflows a project calls at the forge tag it pins. This repository dispatches `release.yml` locally.
+- `.github/actions/` — the release jobs' steps, one composite action per job (`release-build`, `release-windows`, `release-binary`, `release-start`, `release-publish`) and the Nix setup two of them share (`release-nix`).
 
 ## Checks
 
@@ -17,9 +18,11 @@ CI runs `nix flake check` on the Linux runner the organisation's `NP_LINUX_RUNNE
 
 ## Versions
 
-The releasable piece is `piece/forge/piece.toml`. `np release draft forge <level>` bumps that version and writes `piece/forge/release/vX.Y.Z/note.md`. The Git tag is `vX.Y.Z`. A release publishes that note; it ships no archives. np pins the tag in the input it emits. A project's `.github/workflows/release.yml` calls this repository's `release.yml` at that same tag (`uses: noosphere-works/forge/.github/workflows/release.yml@<tag>`). `release-piece.yml` stays here: a relative `uses:` inside the called workflow resolves to this repository at that ref. `actions/checkout` in those jobs checks out the calling project.
+The releasable piece is `piece/forge/piece.toml`. `np release draft forge <level>` bumps that version and writes `piece/forge/release/vX.Y.Z/note.md`. The Git tag is `vX.Y.Z`. A release publishes that note; it ships no archives. np pins the tag in the input it emits. A project's `.github/workflows/release.yml` calls this repository's `release.yml` at that same tag (`uses: noosphere-works/forge/.github/workflows/release.yml@<tag>`). The per-piece workflows stay here: a relative `uses:` inside the called workflow resolves to this repository at that ref. `actions/checkout` in those jobs checks out the calling project; a second checkout fetches `.github/actions` from this repository at `job.workflow_sha`, the commit of the workflow defining the job, into `.forge-release`, and the job runs its action from there, so the steps move with the tag the project pins.
 
-The release workflows take one secret, `NP_GIT_TOKEN`, optional (README, Release). `release.yml` declares it, uses it in `plan` and passes only it to `release-piece.yml`, which uses it in `build` and `binary` and never in `publish`. A step that runs Nix on the project sets it, when it is not empty, as git's env config (`GIT_CONFIG_COUNT`, a `url.<token URL>.insteadOf` rewrite) and as `NIX_CONFIG`'s `access-tokens`, then unsets the variable. Both are needed: Nix's git fetcher (crane's `builtins.fetchGit` of a cargo git dependency) ignores `access-tokens`, and the `github:` fetcher ignores git's config. This repository has no such secret, so its own dispatch runs without it. On Linux runners, the `build` and `binary` jobs first delete preinstalled toolchains no forge job uses (dotnet, Android, GHC, Swift, Boost, the hosted tool cache) so crane's dependency build has the disk to finish; macOS runners skip that step.
+`plan` routes each piece to the per-piece workflow that holds exactly the jobs it runs, so no job inside a piece is skipped: `release-piece-note.yml` (`build`, `publish`) for a piece with no targets, `release-piece-targets.yml` (adds `binary`), `release-piece-started.yml` (adds `start`) and `release-piece-windows.yml` (adds `windows`). `release.yml` has one caller job per workflow, a matrix over the tags routed to it, with a literal name, since GitHub shows a skipped job's name unevaluated; an unused workflow shows one skipped row. `plan`'s route table, its outputs, the caller jobs and the workflows' jobs must agree: a route that does not exist, or one whose workflow does not hold exactly the piece's jobs, fails `plan`, naming the workflow that would fit. actionlint 1.7.12 does not know `job.workflow_*`, so `.github/actionlint.yaml` ignores that one message in the per-piece workflows.
+
+The release workflows take one secret, `NP_GIT_TOKEN`, optional (README, Release). `release.yml` declares it, uses it in `plan` and passes it to the per-piece workflows, which use it in `build`, `windows` and `binary` and never in `publish`. A step that runs Nix on the project sets it, when it is not empty, as git's env config (`GIT_CONFIG_COUNT`, a `url.<token URL>.insteadOf` rewrite) and as `NIX_CONFIG`'s `access-tokens`, then unsets the variable. Both are needed: Nix's git fetcher (crane's `builtins.fetchGit` of a cargo git dependency) ignores `access-tokens`, and the `github:` fetcher ignores git's config. This repository has no such secret, so its own dispatch runs without it. On Linux runners, the `build` and `binary` jobs first delete preinstalled toolchains no forge job uses (dotnet, Android, GHC, Swift, Boost, the hosted tool cache) so crane's dependency build has the disk to finish; macOS runners skip that step.
 
 ## Toolchain pin
 
@@ -27,7 +30,7 @@ fenix does not follow `nixpkgs`: its toolchain paths must stay the ones nix-comm
 
 ## Release inspector
 
-`release-piece.yml` builds the inspector from the released commit, with the forge its project pins, from a recipe it writes to `$RUNNER_TEMP/inspect.nix` (`FLAKE` is `git+file://<checkout>?rev=<sha>&shallow=1`, `SYSTEM` the runner's), then runs it on a writable copy of the target's prefix:
+The `binary` job (`release-binary`) builds the inspector from the released commit, with the forge its project pins, from a recipe it writes to `$RUNNER_TEMP/inspect.nix` (`FLAKE` is `git+file://<checkout>?rev=<sha>&shallow=1`, `SYSTEM` the runner's), then runs it on a writable copy of the target's prefix:
 
 ```sh
 inspector=$(nix build --impure --expr "import \"$RUNNER_TEMP/inspect.nix\"" --no-link --print-out-paths)

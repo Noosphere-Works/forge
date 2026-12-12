@@ -1,0 +1,8 @@
+# actionlint 1.7.12 predates the `job.workflow_repository` and `job.workflow_sha`
+# properties (GitHub, 2026-09), with which each per-piece release job checks out forge's
+# composite actions at its own workflow's commit. Only that message is ignored, and only
+# in those workflows.
+paths:
+    .github/workflows/release-piece-*.yml:
+        ignore:
+            - 'property "workflow_(repository|sha)" is not defined in object type'
