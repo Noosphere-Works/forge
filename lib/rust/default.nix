@@ -428,8 +428,8 @@ in
       # libraries through pkg-config; a gpui window opens Wayland, the
       # Vulkan loader and libglvnd by name, a Bevy window Bevy's own list
       # (its Nix instructions: the Vulkan loader, X11, xkbcommon, Wayland
-      # and ALSA with its plugins), and the loader reads only nixpkgs' Mesa
-      # drivers and NixOS's system drivers, never a host's.
+      # and ALSA with its plugins), and the loader reads one driver: Mesa's
+      # lavapipe from nixpkgs, never a host's.
       #
       # The run path is linked into the binaries (DT_RUNPATH), as nixpkgs
       # does for programs that `dlopen` their libraries, and never put on
@@ -492,8 +492,15 @@ in
                 ];
               };
             };
+            # Lavapipe's manifest alone, as nixpkgs' `mesa.llvmpipeHook`
+            # names it, so the loader tries no other Mesa driver (PowerVR's
+            # logs loader errors where it has no device). The loader takes
+            # its driver list only from the environment or from paths every
+            # Vulkan program reads, so unlike the run path this also reaches
+            # the programs a window process or test starts: a host Vulkan
+            # program among them would load the store's lavapipe.
             runEnvironment = _libraries: {
-              VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d:/run/opengl-driver/share/vulkan/icd.d";
+              VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json";
             };
             runPath = pkgs.lib.makeLibraryPath;
             # A setup hook for the dev shell: every binary cargo links there
