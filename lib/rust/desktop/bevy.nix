@@ -342,6 +342,7 @@ let
     targets = "a Bevy app releases every target (darwin-aarch64, linux-x86_64, windows-x86_64 and web), so it selects none";
     files = "a Bevy app's archives carry its assets/, not declared files";
     generate = "it is a CLI's: a Bevy app ships no man page or completions";
+    web = "it declares a gpui app's web build: a Bevy app's web build is its package, with no size limit";
   };
   refused = builtins.filter (name: metadata ? ${name}) (builtins.attrNames refusedKeys);
 

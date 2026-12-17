@@ -26,8 +26,10 @@ in
 # binary, whose release build happens outside Nix. `targets` and `files`
 # mean what they mean for `cli`, over the targets a desktop app offers;
 # a `darwin-aarch64` path in `files` is relative to the bundle's
-# `Contents/`. A crate without the key is refused, as is a Bevy app,
-# which `bevy` builds.
+# `Contents/`. With `[package.metadata.np.web]` it also has `web`, its
+# web build (`gpui-web.nix`), on every system; without that key, none. A
+# crate without the desktop key is refused, as is a Bevy app, which
+# `bevy` builds.
 {
   workspace,
   crate,
@@ -64,6 +66,21 @@ let
       ;
   };
   inherit (parts) app;
+
+  # The web build, when the manifest declares `[package.metadata.np.web]`.
+  web =
+    if metadata ? web then
+      import ./gpui-web.nix {
+        inherit
+          workspace
+          recipe
+          crate
+          manifest
+          version
+          ;
+      }
+    else
+      null;
 
   # The archives a desktop app's build system offers. Each is built
   # lazily, so a system's own is the only one evaluated.
@@ -260,7 +277,7 @@ let
   # Every check on the manifest and `files` this system's outputs need:
   # `generate` refused, the key a table, a valid `title`, an
   # `identifier` valid when present and present when this system builds
-  # the bundle.
+  # the bundle, and a valid web `limit` when the web key is there.
   checked = builtins.seq declaration (
     builtins.seq title (
       builtins.seq identifier (
@@ -271,7 +288,7 @@ let
             throw "${recipe}: ${key} needs `identifier`, the macOS bundle identifier (a reverse-DNS name, as org.example.app), to build ${title}.app"
           else
             true
-        ) checkedFiles
+        ) (builtins.seq (if web == null then null else web.limit) checkedFiles)
       )
     )
   );
@@ -294,4 +311,8 @@ else
         linuxPrefix linuxBuild
     );
     release.targets = builtins.seq checked selected;
+  }
+  # The web build, on every system, only for an app that declares one.
+  // lib.optionalAttrs (web != null) {
+    web = builtins.seq checked web.bundle;
   }

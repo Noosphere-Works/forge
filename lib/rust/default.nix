@@ -276,8 +276,9 @@ in
     }:
     let
       fenixPkgs = inputs.fenix.packages.${system};
-      # With a Bevy app in the workspace, the dev toolchain also carries the
-      # `wasm32-unknown-unknown` std its web build compiles against.
+      # With a Bevy app in the workspace, or a gpui app that declares a web
+      # build, the dev toolchain also carries the `wasm32-unknown-unknown`
+      # std the web build compiles against.
       toolchain = fenixPkgs.combine (
         [
           (fenixPkgs.stable.withComponents [
@@ -289,7 +290,9 @@ in
           ])
           fenixPkgs.complete.rustfmt
         ]
-        ++ pkgs.lib.optional (bevyMembers != [ ]) fenixPkgs.targets."wasm32-unknown-unknown".stable.rust-std
+        ++ pkgs.lib.optional (
+          bevyMembers != [ ] || webMembers != [ ]
+        ) fenixPkgs.targets."wasm32-unknown-unknown".stable.rust-std
       );
       # What a build needs and nothing else: these components are the ones
       # nix-community.cachix.org serves prebuilt for fenix's own nixpkgs, so a
@@ -402,6 +405,10 @@ in
       # The desktop apps whose engine is Bevy.
       bevyMembers = map (toml: toml.package.name) (
         builtins.filter (toml: engineOf toml == "bevy") desktopManifests
+      );
+      # The gpui apps that declare a web build, `[package.metadata.np.web]`.
+      webMembers = map (toml: toml.package.name) (
+        builtins.filter (toml: engineOf toml == "gpui" && toml.package.metadata.np ? web) desktopManifests
       );
       # The arguments of the shared, workspace-wide builds. They leave every
       # desktop app out (`--workspace` and an `--exclude` for each), so no
@@ -577,8 +584,9 @@ in
         ) "gpui"
         ++ pkgs.lib.optional (bevyMembers != [ ]) "bevy"
       );
-      # The `wasm-bindgen` CLI a Bevy app's web build runs: the version the
-      # workspace's `Cargo.lock` locks, from the project's own nixpkgs
+      # The `wasm-bindgen` CLI a web build runs (a Bevy app's, or a gpui
+      # app's that declares one): the version the workspace's `Cargo.lock`
+      # locks, from the project's own nixpkgs
       # (`wasm-bindgen-cli_<major>_<minor>_<patch>`), since the CLI must
       # equal the crate exactly. When it cannot be had, a stand-in of the
       # same name that prints why and exits 1, so the dev shell still
@@ -620,7 +628,7 @@ in
         if locked == null then
           standIn "Cargo.lock does not exist yet, so forge cannot tell which wasm-bindgen the web build needs: build once to write it, then re-enter the dev shell."
         else if locked == [ ] then
-          standIn "Cargo.lock locks no wasm-bindgen, so forge cannot tell which wasm-bindgen CLI the web build needs: the web build of a Bevy app needs the wasm-bindgen crate, which Bevy brings for wasm32-unknown-unknown. Check that Cargo.lock is the workspace's current one, then re-enter the dev shell."
+          standIn "Cargo.lock locks no wasm-bindgen, so forge cannot tell which wasm-bindgen CLI the web build needs: a web build needs the wasm-bindgen crate, which Bevy, and gpui's web platform, bring for wasm32-unknown-unknown. Check that Cargo.lock is the workspace's current one, then re-enter the dev shell."
         else if builtins.length locked > 1 then
           standIn "Cargo.lock locks several wasm-bindgen versions (${builtins.concatStringsSep ", " locked}), so forge cannot tell which CLI the web build needs, and the CLI must equal the crate exactly. Bring the lock to one version (`cargo tree --invert wasm-bindgen` shows what pulls in each), then re-enter the dev shell."
         else if packaged (attribute version) then
@@ -651,8 +659,8 @@ in
         (fenixPkgs.stable.withComponents buildComponents)
         fenixPkgs.targets."x86_64-unknown-linux-musl".stable.rust-std
       ];
-      # A Bevy app's web build: the build toolchain with the
-      # `wasm32-unknown-unknown` std, and the same nixpkgs.
+      # A web build, a Bevy app's or a gpui app's: the build toolchain with
+      # the `wasm32-unknown-unknown` std, and the same nixpkgs.
       wasm-toolchain = fenixPkgs.combine [
         (fenixPkgs.stable.withComponents buildComponents)
         fenixPkgs.targets."wasm32-unknown-unknown".stable.rust-std
