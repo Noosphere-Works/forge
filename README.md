@@ -305,15 +305,18 @@ surrealdb = forge.lib.tools.surrealdb {
 
 ## Image
 
-`lib.image { flake, piece, kind, port, site ? null }` is the OCI image Fly runs for a piece, built for `x86_64-linux` with `dockerTools.streamLayeredImage`:
+`lib.image { flake, piece, kind, port, site ? null, forward ? null }` is the OCI image Fly runs for a piece, built for `x86_64-linux` with `dockerTools.streamLayeredImage`:
 
 - `flake`: the project's flake. `image` reads only `flake.inputs.nixpkgs` and `flake.packages.x86_64-linux.<name>`, so any attribute set of that shape will do.
 - `piece`: the package to run.
 - `kind`: `rust-backend` (runs `bin/<piece>`), `typescript-backend` (runs `index.js` with bun), `web` (static-web-server on the package's `client`) or `bevy-web` (static-web-server on a Bevy app's `client`, `rust.bevy`'s `package`).
 - `port`: the port, set as `<PIECE>_PORT`.
 - `site`: for a backend, the web package it serves from its own origin, set as `<PIECE>_SITE_ROOT`. `null` or `""` for none.
+- `forward`: for `web` and `bevy-web`, the path prefixes the image forwards to other Fly apps over the private network, as `{ "/v1/" = "http://magos.internal:3100"; }`. `null` (the default) for none; any other kind refuses one. A prefix is `/` and one or more path segments (letters, digits, `.`, `_`, `~`, `-`), each followed by `/`, and no prefix lies inside another; an upstream is `http://<host>:<port>`.
 
 Both static kinds listen on `::` at `port`, answer `/health`, compress responses on the fly, and send `Cache-Control: no-cache` on every response. `web` falls back to `index.html` for a path with no file (a client-side router's page) and marks `/assets/**`, whose names carry content hashes, immutable for a year. `bevy-web` does neither: Bevy's loader would read a fallback page as an asset, and its asset names stay the same across releases. It serves the package's `.br` and `.gz` copies to a browser that accepts them (`compression-static`).
+
+A static kind with a `forward` runs Caddy (from your `pkgs`) instead of static-web-server (`lib/image-forward.nix`). It serves the files as above, and sends every request whose path starts with a forwarded prefix to its upstream, path and query unchanged, then passes the answer back without following a redirect. Request and response headers pass as they arrive: `Origin` is never rewritten and `Sec-Fetch-*` never stripped, each `Set-Cookie` stays its own field, `Location`, `Cookie`, `Authorization`, `User-Agent`, `Cache-Control`, `Retry-After` and the application's own fields go through, and the site's `Cache-Control` and compression never touch a forwarded answer. What Caddy adds as a proxy: `Via: 1.1 Caddy` on the request and the answer, the peer's address appended to `X-Forwarded-For`, and `X-Forwarded-Host` when the request has none; `X-Forwarded-Proto` from Fly's proxy passes as it is. Hop-by-hop fields end at each hop, as HTTP requires. The Caddyfile is adapted and validated while the image builds. Compared with static-web-server, compression on the fly is zstd and gzip, without brotli.
 
 ## Release
 

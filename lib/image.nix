@@ -12,12 +12,16 @@
 #   port   the port the piece listens on
 #   site   optional: the web package a backend serves from its own origin
 #          (`null` or "" for none)
+#   forward  optional: for `web` and `bevy-web`, the path prefixes forwarded
+#          to other Fly apps, `{ "/v1/" = "http://magos.internal:3100"; }`
+#          (`null` for none); see `image-forward.nix`
 {
   flake,
   piece,
   kind,
   port,
   site ? null,
+  forward ? null,
 }:
 let
   system = "x86_64-linux";
@@ -94,8 +98,11 @@ let
     headers = { Cache-Control = "no-cache" }
   '';
 
-  # static-web-server with `config`.
-  static =
+  # static-web-server with `config`, or with a forward, Caddy serving the
+  # same files the same way (`image-forward.nix`).
+  static = config: server: if forward != null then forwarding server else plain config;
+
+  plain =
     config:
     pkgs.dockerTools.streamLayeredImage {
       name = piece;
@@ -108,7 +115,39 @@ let
         ExposedPorts."${portString}/tcp" = { };
       };
     };
+
+  forwarding =
+    server:
+    let
+      caddy = import ./image-forward.nix (
+        server
+        // {
+          inherit pkgs forward;
+          name = piece;
+          root = "${package}/client";
+          port = portString;
+        }
+      );
+    in
+    pkgs.dockerTools.streamLayeredImage {
+      name = piece;
+      extraCommands = ''
+        mkdir -p tmp
+        chmod 1777 tmp
+      '';
+      config = {
+        Entrypoint = caddy.entrypoint;
+        Env = caddy.env;
+        ExposedPorts."${portString}/tcp" = { };
+      };
+    };
 in
+# A backend forwards in its own code.
+assert
+  forward == null
+  || kind == "web"
+  || kind == "bevy-web"
+  || throw "forward is for the web and bevy-web kinds, not ${kind}";
 if kind == "rust-backend" then
   backend [ "${package}/bin/${piece}" ]
 else if kind == "typescript-backend" then
@@ -117,8 +156,16 @@ else if kind == "typescript-backend" then
     "${package}/index.js"
   ]
 else if kind == "web" then
-  static serverConfig
+  static serverConfig {
+    fallback = true;
+    immutable = true;
+    precompressed = false;
+  }
 else if kind == "bevy-web" then
-  static bevyConfig
+  static bevyConfig {
+    fallback = false;
+    immutable = false;
+    precompressed = true;
+  }
 else
   throw "kind must be rust-backend, typescript-backend, web or bevy-web, not ${kind}"

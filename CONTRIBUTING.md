@@ -1,18 +1,19 @@
 # Contributing
 
-forge's product is `flake.lib` (`lib/`). The root `flake.nix` exposes it, the release build gate and two checks that build and run the prebuilt tools np pins.
+forge's product is `flake.lib` (`lib/`). The root `flake.nix` exposes it, the release build gate, two checks that build and run the prebuilt tools np pins, and one that runs a forwarding image's server.
 
 ## Layout
 
 - `lib/` — the recipes a project calls as `forge.lib`.
 - `piece/forge/` — the releasable piece: `piece.toml`, and notes under `release/`.
+- `check/` — the forward check's script and its stand-in upstream (below).
 - `flake.nix` — `checks` on `x86_64-linux` and `aarch64-darwin`, plus `packages.forge` and empty `legacyPackages.npRelease.forge.targets` so `np release` can publish the note. `nixpkgs` here serves the checks, the formatter and fenix; a project passes its own `pkgs`.
 - `.github/workflows/` — `check.yml` runs the checks; `release.yml` and the per-piece `release-piece-<route>.yml` are the reusable release workflows a project calls at the forge tag it pins. This repository dispatches `release.yml` locally.
 - `.github/actions/` — the release jobs' steps, one composite action per job (`release-build`, `release-windows`, `release-binary`, `release-start`, `release-publish`) and the Nix setup two of them share (`release-nix`).
 
 ## Checks
 
-`nix flake check` builds SurrealDB and the Supabase CLI from the pins np prescribes with `lib.tools` and runs them (`surreal version`, `supabase --version`), on `x86_64-linux` and `aarch64-darwin`. Each has failed on a real defect in its Linux recipe: the Supabase CLI's binary could not start without its ELF loader patched to Nix's glibc, and SurrealDB's binary needed `libstdc++` and `libgcc_s` for `autoPatchelfHook`. No other recipe has a check here.
+`nix flake check` builds SurrealDB and the Supabase CLI from the pins np prescribes with `lib.tools` and runs them (`surreal version`, `supabase --version`), on `x86_64-linux` and `aarch64-darwin`. Each has failed on a real defect in its Linux recipe: the Supabase CLI's binary could not start without its ELF loader patched to Nix's glibc, and SurrealDB's binary needed `libstdc++` and `libgcc_s` for `autoPatchelfHook`. `image-forward` runs the server of a forwarding image (`lib/image-forward.nix`) with a stand-in upstream on loopback and checks the forward's rules (`check/image-forward.sh`): the request's headers reach the upstream unchanged, `Origin`, `Sec-Fetch-*`, `Cookie` and `Authorization` among them; each `Set-Cookie` stays its own field; a 303 reaches the client with its `Location` and is not followed; the upstream's `Cache-Control` is not replaced by the site's; and the site's page, fallback, immutable assets and `/health` are still served. A rewritten header there would make the upstream refuse a sign-in (a foreign `Origin` is answered 403), which nothing else would show before a deploy. No other recipe has a check here.
 
 CI runs `nix flake check` on the Linux runner the organisation's `NP_LINUX_RUNNER` variable names, so it checks the `x86_64-linux` tools. Packing archives is `np release` on a consumer: the job copies each target's prefix, seals a desktop app's bundle, runs `lib.release.inspect` from the consumer's locked forge on every file in it (README, Release), and packs it whole. It runs no CLI; it starts a desktop app once from the packed archive (the bundle in the macOS job, the Linux archive on a fresh runner under Xvfb). A desktop app's Linux binary is built by the release job itself, outside Nix on the caller's `linux_desktop_runner`, an Ubuntu 22.04 runner whose glibc is the floor, so only a dispatched release proves that build, its inspection and its start end to end. `x86_64-darwin` is not a system: nixpkgs unstable no longer instantiates it; the Intel Mac archive is `darwin-x86_64` on Apple Silicon.
 
@@ -45,12 +46,17 @@ np's image workflow builds `lib.image` from the released commit, with the forge 
 
 ```sh
 nix build --impure --expr '
-  let flake = builtins.getFlake (builtins.getEnv "FLAKE"); in
-  flake.inputs.forge.lib.image {
+  let
+    flake = builtins.getFlake (builtins.getEnv "FLAKE");
+    forward = builtins.getEnv "FORWARD";
+  in
+  flake.inputs.forge.lib.image ({
     inherit flake;
     piece = builtins.getEnv "PIECE";
     kind = builtins.getEnv "KIND";
     port = builtins.getEnv "PORT";
     site = builtins.getEnv "SITE";
-  }'
+  } // (if forward == "" then { } else { forward = builtins.fromJSON forward; }))'
 ```
+
+`FORWARD` is the JSON object of a web's forwarded prefixes and their upstreams. np passes `forward` only when it is set, so a forge from before `forward` still builds every image without one.

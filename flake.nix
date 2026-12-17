@@ -100,6 +100,42 @@
                 touch $out
               '';
 
+            # A forwarding image's server (`lib/image-forward.nix`) run
+            # against a stand-in upstream (`check/image-forward.sh`): the
+            # forward's header rules, and the site still served beside it.
+            image-forward =
+              let
+                port = 18471;
+                upstreamPort = 18472;
+                site = pkgs.runCommand "forward-check-site" { } ''
+                  mkdir -p $out/assets
+                  echo '<!doctype html><title>forward check page</title>' > $out/index.html
+                  echo 'export {};' > $out/assets/app.js
+                '';
+                server = import ./lib/image-forward.nix {
+                  inherit pkgs port;
+                  name = "forward-check";
+                  root = site;
+                  forward."/v1/" = "http://127.0.0.1:${toString upstreamPort}";
+                  fallback = true;
+                  immutable = true;
+                  precompressed = false;
+                };
+              in
+              pkgs.runCommand "image-forward"
+                {
+                  nativeBuildInputs = [
+                    pkgs.curl
+                    pkgs.jq
+                    pkgs.python3
+                  ];
+                }
+                ''
+                  bash ${./check/image-forward.sh} ${pkgs.caddy}/bin/caddy ${server.config} \
+                    ${./check/upstream.py} ${toString port} ${toString upstreamPort}
+                  touch $out
+                '';
+
             # `release.yml`'s route table against its outputs, its caller
             # jobs and the per-piece workflows (`.github/release-routes.sh`):
             # GitHub drops a route `plan` writes but nothing declares and
