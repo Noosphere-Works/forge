@@ -8,11 +8,12 @@
 #          `flake.packages.x86_64-linux.<name>`, so any attribute set of that
 #          shape will do.
 #   piece  the piece: a package of the flake for x86_64-linux
-#   kind   "rust-backend", "typescript-backend", "web" or "bevy-web"
+#   kind   "rust-backend", "typescript-backend", "web", "bevy-web" or
+#          "gpui-web" (a gpui app's web build, its package's `web`)
 #   port   the port the piece listens on
 #   site   optional: the web package a backend serves from its own origin
 #          (`null` or "" for none)
-#   forward  optional: for `web` and `bevy-web`, the path prefixes forwarded
+#   forward  optional: for `web`, `bevy-web` and `gpui-web`, the path prefixes forwarded
 #          to other Fly apps, `{ "/v1/" = "http://magos.internal:3100"; }`
 #          (`null` for none); see `forward.nix`
 {
@@ -28,7 +29,12 @@ let
   pkgs = import flake.inputs.nixpkgs { inherit system; };
   packages = flake.packages.${system};
   packageOf = name: packages.${name} or (throw "the flake has no package ${name} for ${system}");
-  package = packageOf piece;
+  # What a static image serves: the package, or a gpui app's web build.
+  package =
+    if kind == "gpui-web" then
+      (packageOf piece).web or (throw " declares no web build ([package.metadata.np.web] limit)")
+    else
+      packageOf piece;
   portString = toString port;
   # The keys the piece reads, as np names them: `<PIECE>_PORT`.
   upper = pkgs.lib.toUpper piece;
@@ -98,7 +104,28 @@ let
     headers = { Cache-Control = "no-cache" }
   '';
 
-  # static-web-server with `config`, or with a forward, Caddy serving the
+  # A gpui app's package is its web build: `client` holds the page, the glue,
+  # the wasm and gpui-kit's icons under `assets/icons`, with brotli and gzip
+  # copies of the glue and the wasm. The page is the fallback, so a
+  # conversation's address (`/c/<id>`) loads it; nothing is immutable, since
+  # the files keep their names across releases.
+  gpuiConfig = pkgs.writeText "${piece}-static-web-server.toml" ''
+    [general]
+    host = "::"
+    port = ${portString}
+    root = "${package}/client"
+    page-fallback = "${package}/client/index.html"
+    health = true
+    compression = true
+    compression-static = true
+    cache-control-headers = false
+
+    [[advanced.headers]]
+    source = "**"
+    headers = { Cache-Control = "no-cache" }
+  '';
+
+  # static-web-server with `config`), or with a forward, Caddy serving the
   # same files the same way (`forward.nix`).
   static = config: server: if forward != null then forwarding server else plain config;
 
@@ -147,7 +174,8 @@ assert
   forward == null
   || kind == "web"
   || kind == "bevy-web"
-  || throw "forward is for the web and bevy-web kinds, not ${kind}";
+  || kind == "gpui-web"
+  || throw "forward is for the web, bevy-web and gpui-web kinds, not ${kind}";
 if kind == "rust-backend" then
   backend [ "${package}/bin/${piece}" ]
 else if kind == "typescript-backend" then
@@ -167,5 +195,11 @@ else if kind == "bevy-web" then
     immutable = false;
     precompressed = true;
   }
+else if kind == "gpui-web" then
+  static gpuiConfig {
+    fallback = true;
+    immutable = false;
+    precompressed = true;
+  }
 else
-  throw "kind must be rust-backend, typescript-backend, web or bevy-web, not ${kind}"
+  throw "kind must be rust-backend, typescript-backend, web, bevy-web or gpui-web, not ${kind}"

@@ -291,7 +291,12 @@ in
       darwinPackage
     else
       linuxPrefix linuxBuild
-  );
+  )
+  # The web build rides on the package as `web`, so an image of the
+  # flake's package (`lib.image`, kind `gpui-web`) finds it.
+  // lib.optionalAttrs (web != null) {
+    web = web.bundle;
+  };
   release.targets = builtins.seq checked selected;
 }
 # The web build, on every system, only for an app that declares one.
