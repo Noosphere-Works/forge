@@ -96,7 +96,7 @@ let
     if engineOf manifest.toml == "bevy" then
       "build it with `rust.bevy`, as np does for a crate whose desktop key sets `engine = \"bevy\"`"
     else
-      "build it with `rust.desktop`, as np does for a crate with that key";
+      "build it with `rust.gpui`, as np does for a crate with that key";
 
   # A desktop app's engine, from `engine` in its
   # `[package.metadata.np.desktop]` table: `"bevy"`, or `"gpui"` for
@@ -746,7 +746,7 @@ in
           inherit (carriedWindow) buildInputs;
         };
         inherit (carriedWindow) runEnvironment testEnvironment;
-        # Each engine's own set, whatever the workspace holds: `rust.desktop`
+        # Each engine's own set, whatever the workspace holds: `rust.gpui`
         # builds a gpui app with gpui's alone.
         engines =
           let
@@ -761,7 +761,7 @@ in
     };
 
   cli = import ./cli.nix helpers;
-  inherit (import ./desktop helpers) desktop bevy;
+  inherit (import ./desktop helpers) gpui bevy;
   backend = import ./backend.nix helpers;
   library = import ./library.nix helpers;
 }

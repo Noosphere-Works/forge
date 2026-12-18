@@ -379,7 +379,7 @@ in
 if !isDesktop manifest then
   throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a Bevy app: give it that key with `engine = \"bevy\"`, or build it with the recipe for its kind, as np does"
 else if engineOf manifest.toml != "bevy" then
-  throw "${recipe}: ${key} does not set `engine = \"bevy\"`, so ${crate} is a gpui app: build it with `rust.desktop`, as np does for one"
+  throw "${recipe}: ${key} does not set `engine = \"bevy\"`, so ${crate} is a gpui app: build it with `rust.gpui`, as np does for one"
 else
   {
     package = builtins.seq checked webBundle;

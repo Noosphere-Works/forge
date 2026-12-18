@@ -1,4 +1,4 @@
-# The desktop app recipes, one per engine: `lib.rust.desktop` (gpui) and
+# The desktop app recipes, one per engine: `lib.rust.gpui` and
 # `lib.rust.bevy`, and what both read and ship. `helpers` are the ones
 # `lib/rust/default.nix` shares.
 helpers:
@@ -339,6 +339,6 @@ let
   };
 in
 {
-  desktop = import ./gpui.nix engineHelpers;
+  gpui = import ./gpui.nix engineHelpers;
   bevy = import ./bevy.nix engineHelpers;
 }

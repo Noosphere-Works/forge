@@ -1,4 +1,4 @@
-# A gpui app's web build, which `lib.rust.desktop` gives as `web` when the
+# A gpui app's web build, which `lib.rust.gpui` gives as `web` when the
 # crate's manifest declares `[package.metadata.np.web]`:
 #
 #   [package.metadata.np.web]

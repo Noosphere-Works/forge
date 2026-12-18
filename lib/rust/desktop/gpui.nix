@@ -1,4 +1,4 @@
-# `lib.rust.desktop`: a gpui desktop app's recipe.
+# `lib.rust.gpui`: a gpui desktop app's recipe.
 {
   crateManifest,
   pieceArgs,
@@ -44,7 +44,7 @@ let
     window
     ;
   inherit (pkgs) lib;
-  recipe = "forge rust.desktop";
+  recipe = "forge rust.gpui";
   manifest = crateManifest workspace crate;
   args = pieceArgs workspace crate manifest;
   inherit (args) version;
