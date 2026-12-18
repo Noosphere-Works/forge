@@ -100,7 +100,7 @@
                 touch $out
               '';
 
-            # A forwarding image's server (`lib/image-forward.nix`) run
+            # A forwarding image's server (`lib/image/forward.nix`) run
             # against a stand-in upstream (`check/image-forward.sh`): the
             # forward's header rules, and the site still served beside it.
             image-forward =
@@ -112,7 +112,7 @@
                   echo '<!doctype html><title>forward check page</title>' > $out/index.html
                   echo 'export {};' > $out/assets/app.js
                 '';
-                server = import ./lib/image-forward.nix {
+                server = import ./lib/image/forward.nix {
                   inherit pkgs port;
                   name = "forward-check";
                   root = site;

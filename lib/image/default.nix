@@ -14,7 +14,7 @@
 #          (`null` or "" for none)
 #   forward  optional: for `web` and `bevy-web`, the path prefixes forwarded
 #          to other Fly apps, `{ "/v1/" = "http://magos.internal:3100"; }`
-#          (`null` for none); see `image-forward.nix`
+#          (`null` for none); see `forward.nix`
 {
   flake,
   piece,
@@ -99,7 +99,7 @@ let
   '';
 
   # static-web-server with `config`, or with a forward, Caddy serving the
-  # same files the same way (`image-forward.nix`).
+  # same files the same way (`forward.nix`).
   static = config: server: if forward != null then forwarding server else plain config;
 
   plain =
@@ -119,7 +119,7 @@ let
   forwarding =
     server:
     let
-      caddy = import ./image-forward.nix (
+      caddy = import ./forward.nix (
         server
         // {
           inherit pkgs forward;

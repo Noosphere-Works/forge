@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs a forwarding image's server (`lib/image-forward.nix`) against a
+# Runs a forwarding image's server (`lib/image/forward.nix`) against a
 # stand-in upstream (`upstream.py`) and checks the forward's rules: request
 # headers reach the upstream unchanged (`Origin` and `Sec-Fetch-*` among
 # them), each `Set-Cookie` stays its own field, a 303 reaches the client with

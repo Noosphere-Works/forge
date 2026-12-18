@@ -7,6 +7,6 @@
   typescript = import ./typescript.nix { inherit inputs; };
   postgres = import ./postgres.nix;
   tools = import ./tools.nix;
-  image = import ./image.nix;
-  release = import ./release.nix;
+  image = import ./image;
+  release = import ./release;
 }
