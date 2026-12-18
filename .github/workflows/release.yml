@@ -657,7 +657,7 @@ jobs:
                   # which every piece runs. This table and the workflows must agree: each
                   # route is `release-piece-<route>.yml`, called by `release.yml`'s `<route>`
                   # job, and `plan`'s output `<route>`. The flake check `release-routes`
-                  # (`.github/release-routes.sh`) fails when they do not.
+                  # (`check/release-routes.sh`) fails when they do not.
                   routes='{"note": [], "targets": ["binary"], "started": ["binary", "start"], "windows": ["windows", "binary", "start"]}'
 
                   # A piece's own jobs beside `build` and `publish`: `windows` for each
