@@ -9,37 +9,25 @@
 # and set in the page beside the crate (`web/index.html`), with gpui-kit's
 # icons and brotli and gzip copies of the module and its glue. The build
 # reports the module's size raw, with gzip and with brotli, and fails when
-# its brotli size exceeds `limit`. np reads the same key.
+# its brotli size exceeds `limit`. np reads the same key and refuses one it
+# does not accept (`np doctor`).
 {
   workspace,
   recipe,
   crate,
   manifest,
   version,
+  manifestValue,
 }:
 let
   inherit (workspace) pkgs;
   inherit (pkgs) lib;
-  key = "`[package.metadata.np.web]` in ${manifest.path}";
-  rule = "a positive whole number of bytes, the most the wasm module may weigh compressed with brotli at quality 11";
 
-  # `limit`, which stops evaluation, naming the manifest, when the table
-  # or its `limit` is wrong.
-  limit =
-    let
-      declaration = manifest.toml.package.metadata.np.web;
-      value =
-        if builtins.isAttrs declaration then
-          declaration.limit or null
-        else
-          throw "${recipe}: ${key} must be a table holding `limit`, ${rule}";
-    in
-    if value == null then
-      throw "${recipe}: ${key} needs `limit`, ${rule}"
-    else if !(builtins.isInt value && value > 0) then
-      throw "${recipe}: `limit` in ${key} must be ${rule}"
-    else
-      value;
+  # `limit`: the most bytes the wasm module may weigh compressed with brotli
+  # at quality 11.
+  limit = manifestValue { inherit recipe manifest; } "`limit` in `[package.metadata.np.web]`" (
+    value: builtins.isInt value && value > 0
+  ) ((manifest.toml.package.metadata.np.web or { }).limit or null);
 
   # The crate's folder, read from the workspace's root rather than its
   # source, as the icon is, so a new page rebuilds only what holds it.
@@ -134,7 +122,7 @@ let
         echo "${recipe}: ${crate}'s web module is $raw bytes, $gzip with gzip, $brotli with brotli (limit ${toString limit})" >&2
         printf '{"raw":%s,"gzip":%s,"brotli":%s,"limit":%s}\n' "$raw" "$gzip" "$brotli" ${toString limit} > $out/size.json
         if [ "$brotli" -gt ${toString limit} ]; then
-          over=${lib.escapeShellArg "over the limit of ${toString limit} that ${key} declares"}
+          over=${lib.escapeShellArg "over the limit of ${toString limit} that `[package.metadata.np.web]` in ${manifest.path} declares"}
           echo "${recipe}: ${crate}'s web module is $brotli bytes with brotli at quality 11, $over" >&2
           exit 1
         fi

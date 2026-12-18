@@ -4,9 +4,8 @@
   pieceArgs,
   portableDarwin,
   nativeTargets,
-  isDesktop,
-  engineOf,
   selectTargets,
+  manifestValue,
   checkFiles,
   desktopDeclaration,
   desktopParts,
@@ -27,9 +26,9 @@ in
 # mean what they mean for `cli`, over the targets a desktop app offers;
 # a `darwin-aarch64` path in `files` is relative to the bundle's
 # `Contents/`. With `[package.metadata.np.web]` it also has `web`, its
-# web build (`web.nix`), on every system; without that key, none. A
-# crate without the desktop key is refused, as is a Bevy app, which
-# `bevy` builds.
+# web build (`web.nix`), on every system; without that key, none. np
+# binds this recipe to a gpui app and refuses what its manifest may not
+# declare (`np doctor`).
 {
   workspace,
   crate,
@@ -48,10 +47,8 @@ let
   manifest = crateManifest workspace crate;
   args = pieceArgs workspace crate manifest;
   inherit (args) version;
-  inherit (desktopDeclaration { inherit lib recipe manifest; })
+  inherit (desktopDeclaration { inherit recipe manifest; })
     metadata
-    key
-    declaration
     title
     identifier
     ;
@@ -77,6 +74,7 @@ let
           crate
           manifest
           version
+          manifestValue
           ;
       }
     else
@@ -99,7 +97,6 @@ let
       targets
       manifest
       ;
-    noun = "the desktop app";
     known = desktopTargets;
   };
   # This system's own target, when the piece releases it: `package`
@@ -275,45 +272,29 @@ let
         ln -s ../Applications/${lib.escapeShellArg "${app}/Contents/MacOS/${crate}"} $out/bin/${crate}
       '';
 
-  # Every check on the manifest and `files` this system's outputs need:
-  # `generate` refused, the key a table, a valid `title`, an
-  # `identifier` valid when present and present when this system builds
-  # the bundle, and a valid web `limit` when the web key is there.
-  checked = builtins.seq declaration (
-    builtins.seq title (
-      builtins.seq identifier (
-        builtins.seq (
-          if (metadata ? generate) then
-            throw "${recipe}: `[package.metadata.np] generate` in ${manifest.path} is a CLI's: a desktop app ships no man page or completions"
-          else if selected ? darwin-aarch64 && identifier == null then
-            throw "${recipe}: ${key} needs `identifier`, the macOS bundle identifier (a reverse-DNS name, as org.example.app), to build ${title}.app"
-          else
-            true
-        ) (builtins.seq (if web == null then null else web.limit) checkedFiles)
-      )
+  # What this system's outputs need of the manifest and `files`, read
+  # before anything builds: the `title`, the `identifier` where this system
+  # releases the bundle, the web `limit` when the web key is there, and the
+  # declared files. np is the validator of what the manifest declares
+  # (`np doctor`); forge stops only on a value it cannot build with.
+  checked = builtins.seq title (
+    builtins.seq (if selected ? darwin-aarch64 then identifier else null) (
+      builtins.seq (if web == null then null else web.limit) checkedFiles
     )
   );
 in
-# np reads the same key, so a desktop recipe for an unmarked crate means
-# np and forge disagree on its kind.
-if !isDesktop manifest then
-  throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a desktop app: give it that key, or build it with the recipe for its kind, as np does"
-# A Bevy app has a recipe of its own, which np binds for one.
-else if engineOf manifest.toml == "bevy" then
-  throw "${recipe}: ${key} sets `engine = \"bevy\"`, so ${crate} is a Bevy app: build it with `rust.bevy`, as np does for a Bevy app"
-else
-  {
-    package = builtins.seq checked (
-      if !packaged then
-        pkgs.runCommand "${crate}-${version}" { } "mkdir -p $out"
-      else if system == "aarch64-darwin" then
-        darwinPackage
-      else
-        linuxPrefix linuxBuild
-    );
-    release.targets = builtins.seq checked selected;
-  }
-  # The web build, on every system, only for an app that declares one.
-  // lib.optionalAttrs (web != null) {
-    web = builtins.seq checked web.bundle;
-  }
+{
+  package = builtins.seq checked (
+    if !packaged then
+      pkgs.runCommand "${crate}-${version}" { } "mkdir -p $out"
+    else if system == "aarch64-darwin" then
+      darwinPackage
+    else
+      linuxPrefix linuxBuild
+  );
+  release.targets = builtins.seq checked selected;
+}
+# The web build, on every system, only for an app that declares one.
+// lib.optionalAttrs (web != null) {
+  web = builtins.seq checked web.bundle;
+}

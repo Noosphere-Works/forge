@@ -5,8 +5,7 @@
   portableDarwin,
   knownTargets,
   nativeTargets,
-  isDesktop,
-  desktopRecipe,
+  manifestValue,
   selectTargets,
   placeFunction,
   checkFiles,
@@ -32,8 +31,7 @@ in
 # offers. `files` adds declared files to each prefix, keyed by target and
 # then by path in the prefix. A crate
 # whose manifest lists `[package.metadata.np] generate` kinds ships, in
-# every prefix, what its native build prints for `--generate <kind>`. A
-# crate with `[package.metadata.np.desktop]` is refused.
+# every prefix, what its native build prints for `--generate <kind>`.
 {
   workspace,
   crate,
@@ -92,7 +90,6 @@ let
       manifest
       ;
     recipe = "forge rust.cli";
-    noun = "the CLI";
     known = knownTargets;
   };
 
@@ -102,28 +99,22 @@ let
   # `[package.metadata.np] generate`: the kinds the CLI answers with its
   # hidden `--generate <kind>`, or none without the key.
   kinds = builtins.attrNames (generatedPaths crate);
-  validKinds = builtins.concatStringsSep ", " kinds;
   wanted = manifest.toml.package.metadata.np.generate or null;
-  generateWhere = "forge rust.cli: `[package.metadata.np] generate` in ${manifest.path}";
   generate =
     if wanted == null then
       [ ]
-    else if !(builtins.isList wanted && builtins.all builtins.isString wanted) then
-      throw "${generateWhere} must be a list of kinds from: ${validKinds}"
-    else if wanted == [ ] then
-      throw "${generateWhere} is empty: list one or more of ${validKinds}, or remove it to ship no man page or completions"
     else
-      let
-        unknownKinds = builtins.filter (kind: !(builtins.elem kind kinds)) wanted;
-        repeated = builtins.filter (
-          kind: builtins.length (builtins.filter (other: other == kind) wanted) > 1
-        ) (lib.unique wanted);
-      in
-      if unknownKinds != [ ] then
-        throw "${generateWhere}: unknown kind ${builtins.concatStringsSep ", " unknownKinds}; the kinds are ${validKinds}"
-      else if repeated != [ ] then
-        throw "${generateWhere} lists ${builtins.concatStringsSep ", " repeated} more than once"
-      else
+      manifestValue
+        {
+          recipe = "forge rust.cli";
+          inherit manifest;
+        }
+        "`[package.metadata.np] generate`"
+        (
+          value:
+          builtins.isList value
+          && builtins.all (kind: builtins.isString kind && builtins.elem kind kinds) value
+        )
         wanted;
   # Each kind's text, from the native build once for every prefix: it
   # depends on the clap definition, not the target, so no target binary
@@ -227,19 +218,13 @@ let
         '') (builtins.attrNames entries)
       );
 in
-# A crate with the desktop key is a desktop app, whichever recipe its
-# flake names: np reads the same key, so a CLI recipe for it means np
-# and forge disagree on its kind.
-if isDesktop manifest then
-  throw "forge rust.cli: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a CLI: ${desktopRecipe manifest}"
-else
-  {
-    package =
-      if native == null && files != { } then
-        throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
-      else
-        assemble (if native == null then system else native) nativeBuild;
-    release.targets = builtins.seq checkedFiles (
-      builtins.seq generate (builtins.mapAttrs assemble selected)
-    );
-  }
+{
+  package =
+    if native == null && files != { } then
+      throw "${where}: ${system} has no release target of its own, so `package` cannot take declared files"
+    else
+      assemble (if native == null then system else native) nativeBuild;
+  release.targets = builtins.seq checkedFiles (
+    builtins.seq generate (builtins.mapAttrs assemble selected)
+  );
+}

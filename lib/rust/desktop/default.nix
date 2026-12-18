@@ -3,95 +3,33 @@
 # `lib/rust/default.nix` shares.
 helpers:
 let
-  inherit (helpers) placeFunction;
-
-  # `string`'s characters. Nix strings are bytes, so each character is a
-  # UTF-8 lead byte with the continuation bytes (0x80 to 0xBF) after it.
-  characters =
-    lib: string:
-    let
-      # The second byte of the two-byte UTF-8 form of U+<hex>.
-      secondByte = hex: builtins.substring 1 1 (builtins.fromJSON ''"\u${hex}"'');
-      continuation = byte: byte >= secondByte "0080" && byte <= secondByte "00bf";
-    in
-    builtins.foldl' (
-      found: byte:
-      if found != [ ] && continuation byte then
-        lib.init found ++ [ (lib.last found + byte) ]
-      else
-        found ++ [ byte ]
-    ) [ ] (lib.stringToCharacters string);
-
-  # The control characters, U+0001 to U+001F and U+007F to U+009F (U+0000
-  # cannot be in a Nix string).
-  controlCharacters =
-    lib:
-    map (code: builtins.fromJSON ''"\u${lib.fixedWidthString 4 "0" (lib.toHexString code)}"'') (
-      lib.range 1 31 ++ lib.range 127 159
-    );
+  inherit (helpers) placeFunction manifestValue;
 
   # A desktop app's `[package.metadata.np.desktop]` table, read for
-  # `recipe`: the key as messages name it, the table, and its `title` and
-  # `identifier`. Each value stops evaluation, naming the manifest, when it
-  # is read and wrong.
+  # `recipe`: its `[package.metadata.np]` table, and the `title` and
+  # `identifier` it declares. Each value forge needs stops evaluation, with
+  # the recipe's one message, when it is missing or not one forge can build
+  # with; np refuses every declaration it does not accept (`np doctor`).
   desktopDeclaration =
-    {
-      lib,
-      recipe,
-      manifest,
-    }:
+    { recipe, manifest }:
     let
-      metadata = manifest.toml.package.metadata.np;
-      key = "`[package.metadata.np.desktop]` in ${manifest.path}";
-      declaration =
-        if builtins.isAttrs metadata.desktop then
-          metadata.desktop
-        else
-          throw "${recipe}: ${key} must be a table holding `title` (and `identifier` for macOS), not a value";
+      metadata = manifest.toml.package.metadata.np or { };
+      needed = manifestValue { inherit recipe manifest; };
+      declaration = needed "`[package.metadata.np.desktop]`" builtins.isAttrs (metadata.desktop or null);
     in
     {
-      inherit metadata key declaration;
+      inherit metadata;
 
-      # `title`: the bundle's and the launcher entry's name. 1 to 15
-      # characters (`CFBundleName`'s limit), none of `/ \ : * ? " < > |`
-      # (it names a folder) and no control character.
-      title =
-        let
-          value = declaration.title or null;
-          found = characters lib value;
-          count = builtins.length found;
-          forbidden = lib.stringToCharacters ''/\:*?"<>|'';
-          bad =
-            lib.unique (builtins.filter (character: builtins.elem character forbidden) found)
-            ++ lib.optional (builtins.any (
-              character: builtins.elem character (controlCharacters lib)
-            ) found) "a control character";
-          rule = "1 to 15 characters, none of / \\ : * ? \" < > | and no control character";
-        in
-        if !builtins.isString value then
-          throw "${recipe}: ${key} needs `title`, the app's name: ${rule}"
-        else if count < 1 || count > 15 then
-          throw "${recipe}: `title` in ${key} has ${toString count} characters; it must be ${rule}"
-        else if bad != [ ] then
-          throw "${recipe}: `title` in ${key} holds ${builtins.concatStringsSep ", " bad}; it must be ${rule}"
-        else
-          value;
+      # `title`: the bundle's and the launcher entry's name.
+      title = needed "`title` in `[package.metadata.np.desktop]`" (
+        value: builtins.isString value && value != ""
+      ) (declaration.title or null);
 
-      # `identifier`: the macOS bundle identifier, a reverse-DNS name the
-      # owner chooses (letters, digits and `-` in two or more parts joined
-      # by `.`), or null when absent. Only a bundle needs one.
-      identifier =
-        let
-          value = declaration.identifier or null;
-        in
-        if value == null then
-          null
-        else if
-          builtins.isString value && builtins.match "[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+" value != null
-        then
-          value
-        else
-          throw "${recipe}: `identifier` in ${key} must be a reverse-DNS name: letters, digits and `-` in two or more parts joined by `.`, as org.example.app";
+      # `identifier`: the macOS bundle identifier, which only a bundle
+      # needs, so a recipe reads it only where it builds one.
+      identifier = needed "`identifier` in `[package.metadata.np.desktop]`" builtins.isString (
+        declaration.identifier or null
+      );
     };
 
   # What every desktop app ships around its binary, whatever its engine: the

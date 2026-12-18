@@ -2,26 +2,17 @@
 {
   crateManifest,
   pieceArgs,
-  isDesktop,
-  desktopRecipe,
   ...
 }:
-# A library crate: built, with nothing to install or release. A desktop
-# app is refused.
+# A library crate: built, with nothing to install or release.
 { workspace, crate }:
-let
-  manifest = crateManifest workspace crate;
-in
-if isDesktop manifest then
-  throw "forge rust.library: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a library: ${desktopRecipe manifest}"
-else
-  {
-    package = workspace.craneLib.buildPackage (
-      pieceArgs workspace crate manifest
-      // {
-        # A library has nothing to install: the build compiles it and leaves
-        # `$out` empty.
-        installPhaseCommand = "mkdir -p $out";
-      }
-    );
-  }
+{
+  package = workspace.craneLib.buildPackage (
+    pieceArgs workspace crate (crateManifest workspace crate)
+    // {
+      # A library has nothing to install: the build compiles it and leaves
+      # `$out` empty.
+      installPhaseCommand = "mkdir -p $out";
+    }
+  );
+}

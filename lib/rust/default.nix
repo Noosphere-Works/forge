@@ -84,19 +84,20 @@ let
       ]
     ) (lib.splitString "/" path);
 
-  # A crate whose manifest has `[package.metadata.np.desktop]`: a desktop
-  # app, as np detects the kind. The key's presence decides, whatever its
-  # value.
-  isDesktop = manifest: (manifest.toml.package.metadata.np or { }) ? desktop;
-
-  # What a recipe that is not a desktop app's says to a desktop app's
-  # manifest: the recipe np builds it with, for its engine.
-  desktopRecipe =
-    manifest:
-    if engineOf manifest.toml == "bevy" then
-      "build it with `rust.bevy`, as np does for a crate whose desktop key sets `engine = \"bevy\"`"
+  # A value `recipe` needs from a crate's own `Cargo.toml` (`manifest`):
+  # `value`, read at `key` (as a message names it), when `usable` holds for
+  # it; otherwise evaluation stops with the recipe's one message, naming the
+  # key. np is the validator of what a manifest declares: `np doctor`
+  # reports every declaration np refuses, and `np release` refuses it
+  # before anything builds. So forge judges only whether it can build with
+  # what it reads, and says no more than which key it could not use.
+  manifestValue =
+    { recipe, manifest }:
+    key: usable: value:
+    if usable value then
+      value
     else
-      "build it with `rust.gpui`, as np does for a crate with that key";
+      throw "${recipe}: ${key} in ${manifest.path} is missing or not one forge can build with; `np doctor` names what it must be";
 
   # A desktop app's engine, from `engine` in its
   # `[package.metadata.np.desktop]` table: `"bevy"`, or `"gpui"` for
@@ -117,34 +118,31 @@ let
     {
       lib,
       recipe,
-      noun,
       known,
       offered,
       targets,
       manifest,
     }:
     let
-      valid = builtins.concatStringsSep ", " known;
+      unknown = builtins.filter (name: !(builtins.elem name known)) targets;
       declared = manifest.toml.package.metadata.np.targets or null;
       # The argument wins over the manifest's declaration.
       chosen =
         if targets != null then
-          targets
+          if unknown != [ ] then
+            throw "${recipe}: unknown release target: ${builtins.concatStringsSep ", " unknown}; the targets are ${builtins.concatStringsSep ", " known}"
+          else
+            targets
         else if declared == null then
           null
-        else if !(builtins.isList declared && builtins.all builtins.isString declared) then
-          throw "${recipe}: `[package.metadata.np] targets` in ${manifest.path} must be a list of target names from: ${valid}"
-        else if declared == [ ] then
-          throw "${recipe}: `[package.metadata.np] targets` in ${manifest.path} is empty, so ${noun} would release nothing: list one or more of ${valid}, or remove it to release every target"
         else
-          declared;
-      unknown = builtins.filter (name: !(builtins.elem name known)) (
-        if chosen == null then [ ] else chosen
-      );
+          manifestValue { inherit recipe manifest; } "`[package.metadata.np] targets`" (
+            value:
+            builtins.isList value
+            && builtins.all (name: builtins.isString name && builtins.elem name known) value
+          ) declared;
     in
-    if unknown != [ ] then
-      throw "${recipe}: unknown release target: ${builtins.concatStringsSep ", " unknown}; the targets are ${valid}"
-    else if chosen == null then
+    if chosen == null then
       offered
     else
       lib.getAttrs (builtins.filter (name: offered ? ${name}) chosen) offered;
@@ -252,9 +250,7 @@ let
       portableDarwin
       knownTargets
       nativeTargets
-      isDesktop
-      engineOf
-      desktopRecipe
+      manifestValue
       selectTargets
       placeFunction
       checkFiles

@@ -2,18 +2,12 @@
 {
   crateManifest,
   pieceArgs,
-  isDesktop,
-  desktopRecipe,
   ...
 }:
-# A server crate: built, released by no target. A desktop app is refused.
+# A server crate: built, released by no target.
 { workspace, crate }:
-let
-  manifest = crateManifest workspace crate;
-in
-if isDesktop manifest then
-  throw "forge rust.backend: ${manifest.path} has `[package.metadata.np.desktop]`, so ${crate} is a desktop app, not a backend: ${desktopRecipe manifest}"
-else
-  {
-    package = workspace.craneLib.buildPackage (pieceArgs workspace crate manifest);
-  }
+{
+  package = workspace.craneLib.buildPackage (
+    pieceArgs workspace crate (crateManifest workspace crate)
+  );
+}

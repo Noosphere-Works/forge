@@ -3,8 +3,6 @@
   crateManifest,
   pieceArgs,
   portableDarwin,
-  isDesktop,
-  engineOf,
   desktopDeclaration,
   desktopParts,
   ...
@@ -32,10 +30,7 @@ let
   manifest = crateManifest workspace crate;
   args = pieceArgs workspace crate manifest;
   inherit (args) version;
-  inherit (desktopDeclaration { inherit lib recipe manifest; })
-    metadata
-    key
-    declaration
+  inherit (desktopDeclaration { inherit recipe manifest; })
     title
     identifier
     ;
@@ -337,54 +332,17 @@ let
     else
       { };
 
-  # A key a Bevy app may not set in `[package.metadata.np]`, and why.
-  refusedKeys = {
-    targets = "a Bevy app releases every target (darwin-aarch64, linux-x86_64, windows-x86_64 and web), so it selects none";
-    files = "a Bevy app's archives carry its assets/, not declared files";
-    generate = "it is a CLI's: a Bevy app ships no man page or completions";
-    web = "it declares a gpui app's web build: a Bevy app's web build is its package, with no size limit";
-  };
-  refused = builtins.filter (name: metadata ? ${name}) (builtins.attrNames refusedKeys);
-
-  # Every check on the manifest and the crate's files: the key a table,
-  # no key a Bevy app may not set, a valid `title`, an `identifier`
-  # (every release builds the bundle), and the page and the icon.
-  checked = builtins.seq declaration (
-    builtins.seq
-      (
-        if refused != [ ] then
-          let
-            name = builtins.head refused;
-          in
-          throw "${recipe}: `[package.metadata.np] ${name}` in ${manifest.path}: ${refusedKeys.${name}}; remove it"
-        else
-          true
-      )
-      (
-        builtins.seq title (
-          builtins.seq identifier (
-            builtins.seq (
-              if identifier == null then
-                throw "${recipe}: ${key} needs `identifier`, the macOS bundle identifier (a reverse-DNS name, as org.example.app): a Bevy app always releases ${title}.app"
-              else
-                true
-            ) (builtins.seq page parts.icon)
-          )
-        )
-      )
-  );
+  # What the outputs need of the manifest and the crate's files, read
+  # before anything builds: the `title`, the `identifier` (every release
+  # builds the bundle), and the page and the icon. np binds this recipe to
+  # a Bevy app and refuses what its manifest may not declare (`np doctor`);
+  # forge stops only on a value it cannot build with.
+  checked = builtins.seq title (builtins.seq identifier (builtins.seq page parts.icon));
 in
-# np reads the same key and engine, so this recipe for a crate np does
-# not take for a Bevy app means np and forge disagree on its kind.
-if !isDesktop manifest then
-  throw "${recipe}: ${manifest.path} has no `[package.metadata.np.desktop]`, so ${crate} is not a Bevy app: give it that key with `engine = \"bevy\"`, or build it with the recipe for its kind, as np does"
-else if engineOf manifest.toml != "bevy" then
-  throw "${recipe}: ${key} does not set `engine = \"bevy\"`, so ${crate} is a gpui app: build it with `rust.gpui`, as np does for one"
-else
-  {
-    package = builtins.seq checked webBundle;
-    release = builtins.seq checked {
-      targets = offered;
-      refusal = workspace.wasmBindgen.refusal or null;
-    };
-  }
+{
+  package = builtins.seq checked webBundle;
+  release = builtins.seq checked {
+    targets = offered;
+    refusal = workspace.wasmBindgen.refusal or null;
+  };
+}
