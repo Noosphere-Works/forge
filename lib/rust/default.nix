@@ -132,11 +132,33 @@ in
           ];
       # `Cargo.lock` with each workspace member (a package without `source`)
       # at 0.0.0.
+      # The crates the root `Cargo.toml` patches with a path
+      # (`[patch.<registry>] <name> = { path = … }`): each stands in for a
+      # registry crate at that crate's version, so it keeps its version and
+      # its sources in the dependency build, where a registry crate built
+      # there may compile against it.
+      patchedPaths = pkgs.lib.concatMap (
+        registry:
+        pkgs.lib.concatLists (
+          pkgs.lib.mapAttrsToList (
+            name: spec: pkgs.lib.optional (spec ? path) { inherit name; inherit (spec) path; }
+          ) registry
+        )
+      ) (pkgs.lib.attrValues ((builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).patch or { }));
+      patchedNames = map (patched: patched.name) patchedPaths;
       normalisedLock =
         lockSrc:
         let
           blocks = pkgs.lib.splitString "\n[[package]]\n" (builtins.readFile (lockSrc + "/Cargo.lock"));
-          member = block: !(pkgs.lib.hasInfix "\nsource = " ("\n" + block));
+          nameOf =
+            block:
+            let
+              line = pkgs.lib.findFirst (pkgs.lib.hasPrefix "name = \"") "" (pkgs.lib.splitString "\n" block);
+            in
+            pkgs.lib.removeSuffix "\"" (pkgs.lib.removePrefix "name = \"" line);
+          member =
+            block:
+            !(pkgs.lib.hasInfix "\nsource = " ("\n" + block)) && !(builtins.elem (nameOf block) patchedNames);
           normalise =
             block:
             if member block then
@@ -170,6 +192,13 @@ in
               };
               cargoLock = normalisedLock args.src;
               cleanCargoTomlFilter = unversioned;
+              # A patched crate whole, as it is: its version and its sources.
+              extraDummyScript = pkgs.lib.concatMapStrings (patched: ''
+                chmod -R u+w $out/${patched.path}
+                rm -rf $out/${patched.path}
+                cp -R ${args.src}/${patched.path} $out/${patched.path}
+                chmod -R u+w $out/${patched.path}
+              '') patchedPaths;
             };
             # Vendored from the real source: crane would otherwise vendor from
             # `dummySrc` and build it during evaluation. The vendored crates do
