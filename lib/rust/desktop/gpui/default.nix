@@ -27,7 +27,7 @@ in
 # mean what they mean for `cli`, over the targets a desktop app offers;
 # a `darwin-aarch64` path in `files` is relative to the bundle's
 # `Contents/`. With `[package.metadata.np.web]` it also has `web`, its
-# web build (`gpui-web.nix`), on every system; without that key, none. A
+# web build (`web.nix`), on every system; without that key, none. A
 # crate without the desktop key is refused, as is a Bevy app, which
 # `bevy` builds.
 {
@@ -70,7 +70,7 @@ let
   # The web build, when the manifest declares `[package.metadata.np.web]`.
   web =
     if metadata ? web then
-      import ./gpui-web.nix {
+      import ./web.nix {
         inherit
           workspace
           recipe
@@ -110,7 +110,8 @@ let
   # The build: `--locked --package <crate>` on dependencies of its own
   # (the workspace's shared ones leave the desktop apps out), with what
   # a gpui window needs on this system: gpui's set alone, never the dev
-  # shell's union, so a Bevy app beside it changes nothing here.
+  # shell's union of every engine present, so another app beside it
+  # changes nothing here.
   gpuiWindow = window.engines.gpui;
   windowArgs = {
     inherit (gpuiWindow) nativeBuildInputs buildInputs;

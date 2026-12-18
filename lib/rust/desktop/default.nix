@@ -339,6 +339,6 @@ let
   };
 in
 {
-  gpui = import ./gpui.nix engineHelpers;
-  bevy = import ./bevy.nix engineHelpers;
+  gpui = import ./gpui engineHelpers;
+  bevy = import ./bevy engineHelpers;
 }

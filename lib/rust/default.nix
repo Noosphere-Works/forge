@@ -431,11 +431,10 @@ in
       # builds on: the build's inputs, and the libraries a window process
       # opens by name, whose directories are its run path. On macOS
       # nixpkgs' default SDK links either toolkit and the default linker
-      # suffices, so nothing is added. On Linux the build finds the window
-      # libraries through pkg-config; a gpui window opens Wayland, the
-      # Vulkan loader and libglvnd by name, a Bevy window Bevy's own list
-      # (its Nix instructions: the Vulkan loader, X11, xkbcommon, Wayland
-      # and ALSA with its plugins). A window people run reads the host's GPU
+      # suffices, so nothing is added. On Linux each engine's set is its
+      # own (`desktop/<engine>/window.nix`): the build finds its libraries
+      # through pkg-config, and the window opens its list of libraries by
+      # name. A window people run reads the host's GPU
       # drivers and nixpkgs' Mesa, lavapipe the fallback; tests read
       # lavapipe alone.
       #
@@ -482,39 +481,10 @@ in
             linkRunPath = _libraries: [ ];
           };
           x86_64-linux = {
+            # Each engine's own set, in its directory under `desktop/`.
             engines = {
-              gpui = {
-                nativeBuildInputs = [ pkgs.pkg-config ];
-                buildInputs = [
-                  pkgs.libxkbcommon
-                  pkgs.libxcb
-                  pkgs.fontconfig
-                ];
-                libraries = [
-                  pkgs.wayland
-                  pkgs.vulkan-loader
-                  pkgs.libglvnd
-                ];
-              };
-              bevy = {
-                nativeBuildInputs = [ pkgs.pkg-config ];
-                buildInputs = [
-                  pkgs.alsa-lib
-                  pkgs.udev
-                  pkgs.wayland
-                  pkgs.libxkbcommon
-                ];
-                libraries = [
-                  pkgs.vulkan-loader
-                  pkgs.libx11
-                  pkgs.libxcursor
-                  pkgs.libxi
-                  pkgs.libxrandr
-                  pkgs.libxkbcommon
-                  pkgs.wayland
-                  pkgs.alsa-lib-with-plugins
-                ];
-              };
+              gpui = import ./desktop/gpui/window.nix pkgs;
+              bevy = import ./desktop/bevy/window.nix pkgs;
             };
             # A window people run (`np up`, `cargo run`) offers the loader
             # nixpkgs' Mesa drivers and the host's (NixOS's
