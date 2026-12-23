@@ -4,6 +4,7 @@
 { inputs }:
 {
   rust = import ./rust { inherit inputs; };
+  odin = import ./odin.nix;
   typescript = import ./typescript.nix { inherit inputs; };
   postgres = import ./postgres.nix;
   tools = import ./tools.nix;

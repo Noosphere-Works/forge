@@ -277,6 +277,13 @@ Each piece builds in its own copy of the workspace with the `node_modules` tree 
 - `lib.typescript.library { workspace, package, root ? workspace.root, crateDir ? "crate" }` returns `{ name, package }`: a `tsc --build` type check that installs nothing. `name` is `typescript-<package>` where `<root>/<crateDir>/<package>/Cargo.toml` exists, so the Rust crate keeps the plain name, and `<package>` otherwise.
 - `lib.typescript.backendUrls { pkgs, backends }`, with `backends` a list of `{ key; config; }`, returns `{ <key> = "https://<app>.fly.dev"; }` for each backend whose `config` (its committed `deploy/fly.toml`) names an `app`. A backend without one is left out.
 
+## Odin
+
+`lib.odin.cli { pkgs, system, root, name, odinDir ? "odin" }` builds the command-line tool in `<root>/<odinDir>/<name>` from that folder alone, with your nixpkgs' `odin` and `-o:speed`. Its `piece.toml` gives the version (`[package] version`, `0.0.0` without one). It returns:
+
+- `package`: `bin/<name>`.
+- `release.targets`: the build system's own target, the same build: `linux-x86_64` on `x86_64-linux`, a static binary (Odin writes an object and nixpkgs' musl toolchain links it, with the C library and its maths alone), and `darwin-aarch64` on `aarch64-darwin`, linked against macOS's own libraries. A tool selects no targets and declares no files.
+
 ## Tools
 
 `lib.postgres { pkgs }` is PostgreSQL 17 with pgTAP and plpgsql_check.

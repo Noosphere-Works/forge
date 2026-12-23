@@ -68,6 +68,29 @@ pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") 
       touch $out
     '';
 
+  # An Odin tool (`odin/hello`) built by `lib.odin.cli`: it runs, with a
+  # thread and the C library's maths linked in, and on Linux its release
+  # target passes the inspector a release runs, so it needs nothing from Nix.
+  # On macOS the inspector's tools are the system's, outside this sandbox.
+  odin =
+    let
+      hello = forge.odin.cli {
+        inherit pkgs system;
+        root = ./.;
+        name = "hello";
+      };
+      target = builtins.head (builtins.attrNames hello.release.targets);
+      inspect = forge.release.inspect { inherit pkgs; };
+    in
+    pkgs.runCommand "odin" { } ''
+      ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+        ${inspect}/bin/forge-release-inspect ${target} ${hello.release.targets.${target}} hello cli
+      ''}
+      printed=$(${hello.package}/bin/hello one two)
+      [ "$printed" = "$(printf 'root 9\narguments 2')" ] || { echo "hello printed: $printed" >&2; exit 1; }
+      touch $out
+    '';
+
   # A forwarding image's server (`lib/image/forward.nix`) run
   # against a stand-in upstream (`image-forward.sh`): the
   # forward's header rules, and the site still served beside it.
