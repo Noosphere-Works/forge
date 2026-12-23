@@ -263,12 +263,12 @@ let
         # vendored crates' paths are remapped, so their panic
         # locations name `/cargo/vendor/…`, not the store.
         rustflags = "-C linker-features=-lld --remap-path-prefix=${vendor}=/cargo/vendor";
-        # The oldest glibc the binary runs on: Ubuntu 22.04's. The
+        # The oldest glibc the binary runs on: Ubuntu 24.04's. The
         # release builds and starts it on the caller's
         # `linux_desktop_runner`, which must run this glibc; the
         # release job checks it, and the inspector refuses a binary
         # needing a newer one.
-        glibc = "2.35";
+        glibc = "2.39";
       };
     };
 

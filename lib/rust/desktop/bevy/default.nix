@@ -219,7 +219,7 @@ let
           binary = null;
           native = parts.linuxNative // {
             inherit cargoArgs profile failures;
-            # Bevy's build packages on Ubuntu 22.04, and those a run
+            # Bevy's build packages on Ubuntu 24.04, and those a run
             # needs, as a release of a Bevy 0.20 app with 2D and audio
             # measures them: ALSA, udev and Wayland's client are linked
             # (the binary's NEEDED), so their development packages are
@@ -232,7 +232,7 @@ let
               "libwayland-dev"
             ];
             runtime = [
-              "libasound2"
+              "libasound2t64"
               "libudev1"
               "libwayland-client0"
               "libxkbcommon0"

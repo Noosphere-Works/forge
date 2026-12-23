@@ -11,7 +11,7 @@
 #         on Windows)
 # kind    the piece's kind: cli, backend, web, library, flake, unknown or
 #         desktop. Every kind but desktop is judged by the rules below.
-# glibc   a Linux desktop app's glibc floor, as 2.35 (`passthru.native.glibc`)
+# glibc   a Linux desktop app's glibc floor, as 2.39 (`passthru.native.glibc`)
 # needed  the shared libraries a Linux desktop app's binary may name, or the
 #         DLLs a Windows one may import, separated by spaces
 #         (`passthru.native.needed`)
@@ -131,7 +131,7 @@ case "$kind" in
   *) refuse "'$kind' is not a kind forge knows" ;;
 esac
 if [ "$kind" = desktop ] && [ "$target" = linux-x86_64 ]; then
-  [[ $floor =~ ^[0-9]+\.[0-9]+$ ]] || refuse "'$floor' is not a glibc version such as 2.35"
+  [[ $floor =~ ^[0-9]+\.[0-9]+$ ]] || refuse "'$floor' is not a glibc version such as 2.39"
   [ ${#allowed[@]} -gt 0 ] || refuse "the list of libraries the binary may need is empty"
 fi
 if [ "$kind" = desktop ] && [ "$target" = windows-x86_64 ]; then

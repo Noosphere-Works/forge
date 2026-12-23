@@ -228,12 +228,12 @@ runs:
                 triple=$(jq -r '.triple' <<< "$native")
                 rustflags=$(jq -r '.rustflags' <<< "$native")
                 glibc=$(jq -r '.glibc' <<< "$native")
-                [[ "$glibc" =~ ^[0-9]+\.[0-9]+$ ]] || fail "$TARGET's passthru.native.glibc is \"$glibc\", not a glibc version such as 2.35"
+                [[ "$glibc" =~ ^[0-9]+\.[0-9]+$ ]] || fail "$TARGET's passthru.native.glibc is \"$glibc\", not a glibc version such as 2.39"
                 host=$(getconf GNU_LIBC_VERSION) || fail "this runner reports no glibc version (getconf GNU_LIBC_VERSION)"
                 host=${host#glibc }
                 echo "$TARGET: this runner's glibc is $host, the target's floor $glibc"
                 if [ "$host" != "$glibc" ]; then
-                  fail "this runner's glibc is $host, not $TARGET's floor $glibc: linux_desktop_runner (or NP_LINUX_DESKTOP_RUNNER) must name an x86_64 runner whose glibc is $glibc, such as an Ubuntu 22.04 one for 2.35"
+                  fail "this runner's glibc is $host, not $TARGET's floor $glibc: linux_desktop_runner (or NP_LINUX_DESKTOP_RUNNER) must name an x86_64 runner whose glibc is $glibc, such as an Ubuntu 24.04 one for 2.39"
                 fi
                 needed=$(jq -r '.needed | join(" ")' <<< "$native")
                 packages=$(jq -r '.packages | join(" ")' <<< "$native")

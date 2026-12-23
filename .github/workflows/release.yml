@@ -83,7 +83,7 @@ on:
                 type: string
                 default: ''
             linux_desktop_runner:
-                description: "The runner label for a desktop app's Linux build and start, needed when a piece has one: an x86_64 runner whose glibc is the target's floor (2.35, Ubuntu 22.04). Empty: the NP_LINUX_DESKTOP_RUNNER variable"
+                description: "The runner label for a desktop app's Linux build and start, needed when a piece has one: an x86_64 runner whose glibc is the target's floor (2.39, Ubuntu 24.04). Empty: the NP_LINUX_DESKTOP_RUNNER variable"
                 required: false
                 type: string
                 default: ''
